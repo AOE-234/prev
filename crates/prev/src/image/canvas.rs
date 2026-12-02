@@ -227,10 +227,15 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ImageCanvas<'_, Message
         match event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 state.pointer = Some(*position);
+                // A pinch zooms only over the page, not lists and sliders.
+                #[cfg(target_os = "macos")]
+                winit::platform::pinch::set_zooms(cursor.is_over(*viewport));
             }
             // Positions from before may be in another scale, or stale.
             Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Rescaled(_)) => {
                 state.pointer = None;
+                #[cfg(target_os = "macos")]
+                winit::platform::pinch::set_zooms(false);
             }
             _ => {}
         }

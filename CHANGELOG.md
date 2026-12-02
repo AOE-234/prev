@@ -21,6 +21,7 @@ All notable changes to prev. Versions follow
 
 - Pinching on a Mac trackpad zooms a PDF or an image about the pointer,
   as in Preview; iced, which prev is built on, dropped the gesture.
+  Elsewhere, over the sidebar or a slider, a pinch does nothing.
 
 ### Changed
 

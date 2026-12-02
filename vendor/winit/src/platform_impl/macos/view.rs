@@ -986,23 +986,29 @@ impl WinitView {
     }
 
     /// Sends a trackpad pinch as a Command-scroll, which prev zooms with
-    /// about the pointer, as Preview does a pinch. The view grows by
+    /// about the pointer, as Preview does a pinch; only while prev says the
+    /// pointer is over something a pinch zooms (`platform::pinch`), so
+    /// lists and sliders elsewhere stay put. The view grows by
     /// `1 + magnification`, as in Preview: prev zooms by 1.1 for each 3
     /// pixels of Command-scroll (`LINE_SCROLL_ZOOM` and
     /// `PIXELS_PER_ZOOM_STEP` in its PDF and image canvases), and iced hands
-    /// pixel deltas on as they come. Command is pressed for the scroll and
-    /// let go after it, unless it was already held, and the view's own
-    /// record of the modifiers is left alone.
+    /// pixel deltas on as they come. For the scroll Command alone is held,
+    /// whatever other keys are, and then the keys held before come back;
+    /// the view's own record of the modifiers is left alone.
     fn queue_pinch_as_command_scroll(&self, magnification: f64) {
         let factor = 1.0 + magnification;
-        if magnification == 0.0 || !factor.is_finite() || factor <= 0.0 {
+        if magnification == 0.0
+            || !factor.is_finite()
+            || factor <= 0.0
+            || !crate::platform::pinch::zooms()
+        {
             return;
         }
         let pixels = 3.0 * factor.ln() / 1.1f64.ln();
         let held = self.ivars().modifiers.get();
-        let added = !held.state().contains(ModifiersState::SUPER);
-        if added {
-            let command = Modifiers::from(held.state() | ModifiersState::SUPER);
+        let changed = held.state() != ModifiersState::SUPER;
+        if changed {
+            let command = Modifiers::from(ModifiersState::SUPER);
             self.queue_event(WindowEvent::ModifiersChanged(command));
         }
         self.queue_event(WindowEvent::MouseWheel {
@@ -1010,7 +1016,7 @@ impl WinitView {
             delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, pixels)),
             phase: TouchPhase::Moved,
         });
-        if added {
+        if changed {
             self.queue_event(WindowEvent::ModifiersChanged(held));
         }
     }
