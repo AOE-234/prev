@@ -34,26 +34,84 @@ pub fn set_handler(handler: impl Fn(PathBuf) + Send + 'static) {
 }
 
 /// Adds `path` to the top of prev's recent files, unless it is a file of
-/// the moment in the temporary folder, such as one a drag or paste made.
+/// the moment: in the temporary folder, or one prev wrote for a drag.
 /// Call it on the main thread, where iced runs.
 pub fn note(path: &Path) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    if is_temporary(path) || !path.is_file() {
+    if is_disposable(path) || !path.is_file() {
         return;
     }
-    let Some(path) = path.to_str() else {
+    let Some(url) = file_url(path) else {
         return;
     };
-    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     NSDocumentController::sharedDocumentController(mtm).noteNewRecentDocumentURL(&url);
 }
 
-fn is_temporary(path: &Path) -> bool {
-    let temp = std::env::temp_dir();
-    let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
-    path.starts_with(&temp)
+fn is_disposable(path: &Path) -> bool {
+    [std::env::temp_dir(), crate::drag::drag_folder()]
+        .into_iter()
+        .any(|folder| path.starts_with(std::fs::canonicalize(&folder).unwrap_or(folder)))
+}
+
+/// A file URL for `path` from its bytes, so names that are not UTF-8 work.
+fn file_url(path: &Path) -> Option<Retained<NSURL>> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL-terminated path that outlives the call.
+    let url = unsafe {
+        NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+            std::ptr::NonNull::new(bytes.as_ptr().cast_mut())?,
+            false,
+            None,
+        )
+    };
+    Some(url)
+}
+
+/// The path of the file `url` names, from its bytes.
+fn url_path(url: &NSURL) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a file URL's path, NUL-terminated, valid while `url` lives.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(url.fileSystemRepresentation().as_ptr()) };
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes.to_bytes()))
+}
+
+/// What the menu calls each file: its name, with as many of its folders
+/// as tell it from others of the same name, nearest first, as Preview's
+/// menu does.
+fn titles(paths: &[PathBuf]) -> Vec<String> {
+    let name = |path: &Path, depth: usize| {
+        let mut parts = path
+            .iter()
+            .rev()
+            .map(|part| part.to_string_lossy().into_owned());
+        let file = parts.next().unwrap_or_default();
+        let folders: Vec<String> = parts.take(depth).collect();
+        if folders.is_empty() {
+            file
+        } else {
+            format!("{file} — {}", folders.join(" ‹ "))
+        }
+    };
+    paths
+        .iter()
+        .map(|path| {
+            let others: Vec<&PathBuf> = paths
+                .iter()
+                .filter(|other| *other != path && other.file_name() == path.file_name())
+                .collect();
+            let depth = (0..path.iter().count())
+                .find(|&depth| {
+                    others
+                        .iter()
+                        .all(|other| name(other, depth) != name(path, depth))
+                })
+                .unwrap_or(0);
+            name(path, depth)
+        })
+        .collect()
 }
 
 define_class!(
@@ -82,11 +140,9 @@ define_class!(
             let Ok(url) = object.downcast::<NSURL>() else {
                 return;
             };
-            let Some(path) = url.path() else {
-                return;
-            };
+            let path = url_path(&url);
             if let Some(handler) = &*HANDLER.lock().unwrap_or_else(|e| e.into_inner()) {
-                handler(PathBuf::from(path.to_string()));
+                handler(path);
             }
         }
 
@@ -109,28 +165,26 @@ impl RecentMenu {
         let urls = NSDocumentController::sharedDocumentController(mtm).recentDocumentURLs();
         let paths: Vec<(Retained<NSURL>, PathBuf)> = urls
             .iter()
-            .filter_map(|url| Some((url.clone(), PathBuf::from(url.path()?.to_string()))))
+            .map(|url| {
+                let path = url_path(&url);
+                (url, path)
+            })
             .collect();
-        let name = |path: &Path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned())
-        };
-        let workspace = NSWorkspace::sharedWorkspace();
-        for (url, path) in &paths {
-            let mut title = name(path);
-            let shared = paths
+        let titles = titles(
+            &paths
                 .iter()
-                .filter(|(_, other)| name(other) == title)
-                .count()
-                > 1;
-            if shared && let Some(folder) = path.parent().and_then(Path::file_name) {
-                title = format!("{title} — {}", folder.to_string_lossy());
-            }
-            let item = menu_item(mtm, &title, Some(sel!(openRecent:)));
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>(),
+        );
+        let workspace = NSWorkspace::sharedWorkspace();
+        for ((url, _), title) in paths.iter().zip(&titles) {
+            let item = menu_item(mtm, title, Some(sel!(openRecent:)));
             unsafe { item.setTarget(Some(self)) };
             unsafe { item.setRepresentedObject(Some(url)) };
-            let icon = workspace.iconForFile(&NSString::from_str(&path.to_string_lossy()));
+            let Some(name) = url.path() else {
+                continue;
+            };
+            let icon = workspace.iconForFile(&name);
             icon.setSize(NSSize::new(16.0, 16.0));
             item.setImage(Some(&icon));
             show_image(&item);
@@ -202,4 +256,40 @@ pub fn install_menu(title: &str, clear: &str, after: isize) {
     item.setSubmenu(Some(&recent));
     file.insertItem_atIndex(&item, after + 1);
     DELEGATE.with(|slot| *slot.borrow_mut() = Some(delegate));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn titled(paths: &[&str]) -> Vec<String> {
+        titles(&paths.iter().map(PathBuf::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn names_alone_when_they_differ() {
+        assert_eq!(
+            titled(&["/a/one.pdf", "/b/two.pdf"]),
+            ["one.pdf", "two.pdf"]
+        );
+    }
+
+    #[test]
+    fn same_names_show_their_folders() {
+        assert_eq!(
+            titled(&["/a/Week 2/report.pdf", "/a/Week 3/report.pdf", "/c/x.png"]),
+            ["report.pdf — Week 2", "report.pdf — Week 3", "x.png"]
+        );
+    }
+
+    #[test]
+    fn same_folders_show_more_of_the_path() {
+        assert_eq!(
+            titled(&["/ClientA/Scans/report.pdf", "/ClientB/Scans/report.pdf"]),
+            [
+                "report.pdf — Scans ‹ ClientA",
+                "report.pdf — Scans ‹ ClientB"
+            ]
+        );
+    }
 }

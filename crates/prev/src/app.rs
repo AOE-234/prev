@@ -442,14 +442,7 @@ impl Prev {
         prev.apply_motion();
         prev.apply_input_direction();
         #[cfg(target_os = "macos")]
-        {
-            prev::menu_macos::install();
-            prev::recents_macos::install_menu(
-                &prev::fl!("menu-open-recent"),
-                &prev::fl!("menu-clear-recent"),
-                0,
-            );
-        }
+        prev::menu_macos::install();
         prev.reload_omarchy();
         let task = prev.open_paths(paths);
         let system = iced::system::theme().map(Message::SystemTheme);
@@ -506,15 +499,29 @@ impl Prev {
         let mut images = Vec::new();
         for path in paths {
             let path = prev_store::paths::canonical(&path);
-            // Opened again or not, a file goes to the top of the recent
-            // ones, as in Preview.
-            #[cfg(target_os = "macos")]
-            prev::recents_macos::note(&path);
             if let Some(id) = self.window_showing(&path) {
+                // Opened again, a file goes to the top of the recent ones,
+                // as in Preview, and an image among others is shown.
+                #[cfg(target_os = "macos")]
+                prev::recents_macos::note(&path);
                 tasks.push(tools::bring_forward(id));
+                let index = self
+                    .images_mut(id)
+                    .and_then(|images| images.paths().position(|shown| shown == path));
+                if let Some(index) = index {
+                    tasks.push(self.with_images(id, |images| {
+                        images.update(image_window::Message::Select(index))
+                    }));
+                }
                 continue;
             }
-            match filetype::detect_path(&path) {
+            let kind = filetype::detect_path(&path);
+            // Only files prev can show go among the recent ones.
+            #[cfg(target_os = "macos")]
+            if matches!(kind, Ok(Some(_))) {
+                prev::recents_macos::note(&path);
+            }
+            match kind {
                 Ok(Some(FileKind::Image(format))) => images.push((path, Source::Raster(format))),
                 Ok(Some(FileKind::Svg)) => images.push((path, Source::Svg)),
                 _ => tasks.push(self.open_document(path)),
