@@ -58,6 +58,11 @@ struct State {
     /// Whether a pan is under way, as this canvas last saw; `None` once its
     /// state is made anew, when the viewer's copy says.
     panning: Option<bool>,
+    /// Whether Command and Shift are held, as this canvas last saw and told
+    /// the viewer; `None` once its state is made anew, when the viewer's
+    /// copy, a message behind, says.
+    command: Option<bool>,
+    shift: Option<bool>,
     last_click: Option<Click>,
     modifiers: Modifiers,
     reported_view: Option<Area>,
@@ -209,31 +214,43 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         // that come together would otherwise leave a pan going.
         let panning = state.panning.unwrap_or(self.viewer.panning());
         let pointer = state.pointer;
-        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
-            state.pointer = Some(*position);
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.pointer = Some(*position);
+            }
+            // Positions from before may be in another scale, or stale.
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Rescaled(_)) => {
+                state.pointer = None;
+            }
+            _ => {}
         }
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                // Always sent: this widget's state is new whenever the
-                // layout around it changes, so it cannot tell what changed.
-                if modifiers.shift() != self.viewer.shift() {
+                // Compared with what this canvas last told the viewer, as
+                // the viewer's copy is a message behind: a key pressed and
+                // let go in one batch would otherwise send the press and not
+                // the release.
+                if modifiers.shift() != state.shift.unwrap_or(self.viewer.shift()) {
                     shell.publish((self.on_message)(PdfMessage::Shift(modifiers.shift())));
                 }
                 // With the command key, a drag pans and the pointer stays
                 // the plain arrow over text.
-                if modifiers.command() != self.viewer.command() {
+                if modifiers.command() != state.command.unwrap_or(self.viewer.command()) {
                     shell.publish((self.on_message)(PdfMessage::Command(modifiers.command())));
                 }
+                state.shift = Some(modifiers.shift());
+                state.command = Some(modifiers.command());
                 state.modifiers = *modifiers
             }
             // With the command key (Ctrl, ⌘ on macOS), dragging moves the
             // view around whatever tool is chosen. The middle button
             // scrolls as in a browser, which the scrollable does.
-            // The canvas's own modifiers come first: the viewer's copy is a
+            // The canvas's own record comes first: the viewer's copy is a
             // message behind, so a click straight after the key went down
-            // would select text instead.
+            // would select text instead, and one straight after it came up
+            // would pan.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if state.modifiers.command() || self.viewer.command() =>
+                if state.command.unwrap_or(self.viewer.command()) =>
             {
                 if cursor.position_over(*viewport).is_some() {
                     state.pan_from = pointer;

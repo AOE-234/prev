@@ -224,8 +224,15 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ImageCanvas<'_, Message
         }
 
         let pointer = state.pointer;
-        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
-            state.pointer = Some(*position);
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.pointer = Some(*position);
+            }
+            // Positions from before may be in another scale, or stale.
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Rescaled(_)) => {
+                state.pointer = None;
+            }
+            _ => {}
         }
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {

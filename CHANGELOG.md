@@ -15,7 +15,8 @@ All notable changes to prev. Versions follow
 - A scroll wheel or touchpad brushed during a pan no longer zooms a PDF
   or an image about the pointer and throws the view.
 - A ⌘-click (Ctrl-click) straight after the key went down pans instead
-  of selecting text, and a ⌘-click let go at once no longer leaves the
+  of selecting text, one straight after the key came up selects text
+  instead of panning, and a ⌘-click let go at once no longer leaves the
   PDF panning as the pointer moves with no button held.
 
 - Pinching on a Mac trackpad zooms a PDF or an image about the pointer,
