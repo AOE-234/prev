@@ -8,7 +8,10 @@ All notable changes to prev. Versions follow
 ### Fixed
 
 - Dragging a zoomed-in image no longer jumps by its scroll position as
-  the drag begins; the pan starts from the first move, as a PDF's does.
+  the drag begins.
+- A pan follows the pointer from the press on, on images and PDFs, so
+  the view moves exactly as far as the drag; it used to start at the
+  first move and drop the distance to it, the whole of a short flick.
 - A scroll wheel or touchpad brushed during a pan no longer zooms a PDF
   or an image about the pointer and throws the view.
 - A ⌘-click (Ctrl-click) straight after the key went down pans instead
