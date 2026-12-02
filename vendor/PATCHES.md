@@ -117,6 +117,19 @@ keeps to itself:
   winit ignored appearance changes of such windows, so a switch between
   light and dark in System Settings never reached an app following the
   system.
+- `src/platform_impl/macos/view.rs`: precise scrolls (touchpads, and
+  the many mice macOS reports the same way) are sent in points, as macOS
+  gives them, not device pixels. iced takes pixel deltas as points, so
+  on a Retina display the view scrolled twice as far as the fingers
+  moved; Preview's moves with them.
+- `src/platform_impl/macos/view.rs`: a trackpad pinch is also sent as
+  a Command-scroll: Command alone down, a scroll by pixels, then the keys
+  held before. iced has no pinch event and drops winit's `PinchGesture`,
+  and prev zooms with Command-scroll about the pointer. The scroll is
+  sized so the view grows by `1 + magnification` each time, as in
+  Preview, given prev's 1.1 per 3 points. It is sent only while prev
+  says, through `src/platform/pinch.rs` (new), that the pointer is over
+  a page or an image, so a pinch leaves lists and sliders alone.
 - `src/window.rs`: `set_cursor` shows the standard arrow for
   `CursorIcon::Pointer`. prev uses no pointing hand, and iced's own
   widgets, such as buttons, checkboxes and menus, ask for it; this one

@@ -80,7 +80,8 @@ fn visible_area(bounds: Rectangle, viewport: &Rectangle) -> Area {
 
 /// Pixels of scrolling that make one zoom step. macOS reports most mice,
 /// not only touchpads, as moving by pixels, a few at a time, so a notch
-/// there is only a handful of them.
+/// there is only a handful of them; they are points there, on any display
+/// (see the winit patch).
 const PIXELS_PER_ZOOM_STEP: f32 = if cfg!(target_os = "macos") { 3.0 } else { 40.0 };
 
 /// How many zoom steps a wheel event makes. A mouse wheel moves by whole
@@ -217,10 +218,15 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         match event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 state.pointer = Some(*position);
+                // A pinch zooms only over the page, not lists and sliders.
+                #[cfg(target_os = "macos")]
+                winit::platform::pinch::set_zooms(cursor.is_over(*viewport));
             }
             // Positions from before may be in another scale, or stale.
             Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Rescaled(_)) => {
                 state.pointer = None;
+                #[cfg(target_os = "macos")]
+                winit::platform::pinch::set_zooms(false);
             }
             _ => {}
         }
@@ -228,8 +234,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 // Compared with what this canvas last told the viewer, as
                 // the viewer's copy is a message behind: a key pressed and
-                // let go in one batch would otherwise send the press and not
-                // the release.
+                // let go in one batch, as a pinch does with Command, would
+                // otherwise send the press and not the release.
                 if modifiers.shift() != state.shift.unwrap_or(self.viewer.shift()) {
                     shell.publish((self.on_message)(PdfMessage::Shift(modifiers.shift())));
                 }
