@@ -691,8 +691,10 @@ declare_class!(
             let delta = {
                 let (x, y) = unsafe { (event.scrollingDeltaX(), event.scrollingDeltaY()) };
                 if unsafe { event.hasPreciseScrollingDeltas() } {
-                    let delta = LogicalPosition::new(x, y).to_physical(self.scale_factor());
-                    MouseScrollDelta::PixelDelta(delta)
+                    // prev: in points, as macOS gives them. iced takes pixel
+                    // deltas as points, so on a Retina display device pixels
+                    // scrolled twice as far as the fingers moved.
+                    MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y))
                 } else {
                     MouseScrollDelta::LineDelta(x as f32, y as f32)
                 }
@@ -989,8 +991,8 @@ impl WinitView {
     /// about the pointer, as Preview does a pinch; only while prev says the
     /// pointer is over something a pinch zooms (`platform::pinch`), so
     /// lists and sliders elsewhere stay put. The view grows by
-    /// `1 + magnification`, as in Preview: prev zooms by 1.1 for each 3
-    /// pixels of Command-scroll (`LINE_SCROLL_ZOOM` and
+    /// `1 + magnification`, as in Preview: prev zooms by 1.1 for each 1.5
+    /// points of Command-scroll (`LINE_SCROLL_ZOOM` and
     /// `PIXELS_PER_ZOOM_STEP` in its PDF and image canvases), and iced hands
     /// pixel deltas on as they come. For the scroll Command alone is held,
     /// whatever other keys are, and then the keys held before come back;
@@ -1004,7 +1006,7 @@ impl WinitView {
         {
             return;
         }
-        let pixels = 3.0 * factor.ln() / 1.1f64.ln();
+        let pixels = 1.5 * factor.ln() / 1.1f64.ln();
         let held = self.ivars().modifiers.get();
         let changed = held.state() != ModifiersState::SUPER;
         if changed {
