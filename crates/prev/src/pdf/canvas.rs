@@ -49,8 +49,11 @@ struct State {
     pressed: bool,
     /// Where a pan last had the pointer, in window coordinates; set by the
     /// first move, as the cursor the press comes with is offset by the
-    /// scroll position. Whether a pan is under way is the viewer's.
+    /// scroll position.
     pan_from: Option<iced::Point>,
+    /// Whether a pan is under way, as this canvas last saw; `None` once its
+    /// state is made anew, when the viewer's copy says.
+    panning: Option<bool>,
     last_click: Option<Click>,
     modifiers: Modifiers,
     reported_view: Option<Area>,
@@ -198,6 +201,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         }
 
         let to_document = |point: iced::Point| (point.x - bounds.x, point.y - bounds.y);
+        // The viewer's copy is a message behind: a press and its release
+        // that come together would otherwise leave a pan going.
+        let panning = state.panning.unwrap_or(self.viewer.panning());
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 // Always sent: this widget's state is new whenever the
@@ -215,16 +221,20 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
             // With the command key (Ctrl, ⌘ on macOS), dragging moves the
             // view around whatever tool is chosen. The middle button
             // scrolls as in a browser, which the scrollable does.
+            // The canvas's own modifiers come first: the viewer's copy is a
+            // message behind, so a click straight after the key went down
+            // would select text instead.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if self.viewer.command() =>
+                if state.modifiers.command() || self.viewer.command() =>
             {
                 if cursor.position_over(*viewport).is_some() {
                     state.pan_from = None;
+                    state.panning = Some(true);
                     shell.publish((self.on_message)(PdfMessage::Panning(true)));
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) if self.viewer.panning() => {
+            Event::Mouse(mouse::Event::CursorMoved { position }) if panning => {
                 if let Some(from) = state.pan_from.replace(*position) {
                     // The content moves under the pointer, so scroll against it.
                     let (dx, dy) = (from.x - position.x, from.y - position.y);
@@ -234,10 +244,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if self.viewer.panning() =>
-            {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if panning => {
                 state.pan_from = None;
+                state.panning = Some(false);
                 shell.publish((self.on_message)(PdfMessage::Panning(false)));
                 shell.capture_event();
             }
@@ -278,6 +287,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                 let (x, y) = cursor.land().position().map_or((0.0, 0.0), to_document);
                 shell.publish((self.on_message)(PdfMessage::Release { x, y }));
             }
+            // A wheel or touchpad brushed during a pan would zoom about the
+            // pointer and throw the view; the drag keeps it.
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) if panning => {
+                shell.capture_event();
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if state.modifiers.command() => {
                 let Some(position) = cursor.position_over(*viewport) else {
                     return;
@@ -300,16 +314,20 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: Cursor,
         viewport: &Rectangle,
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        // Panning, or about to with the command key held: the plain arrow,
-        // not the I-beam over text.
-        if self.viewer.panning() || self.viewer.command() && cursor.is_over(*viewport) {
-            return mouse::Interaction::Idle;
+        let state = tree.state.downcast_ref::<State>();
+        // A closed hand while panning, an open one with the command key
+        // held, as a drag will pan.
+        if state.panning.unwrap_or(self.viewer.panning()) {
+            return mouse::Interaction::Grabbing;
+        }
+        if self.viewer.command() && cursor.is_over(*viewport) {
+            return mouse::Interaction::Grab;
         }
         let Some(position) = cursor.position_over(*viewport) else {
             return mouse::Interaction::None;

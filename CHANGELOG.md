@@ -3,6 +3,24 @@
 All notable changes to prev. Versions follow
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Fixed
+
+- Dragging a zoomed-in image no longer jumps by its scroll position as
+  the drag begins; the pan starts from the first move, as a PDF's does.
+- A scroll wheel or touchpad brushed during a pan no longer zooms a PDF
+  or an image about the pointer and throws the view.
+- A ⌘-click (Ctrl-click) straight after the key went down pans instead
+  of selecting text, and a ⌘-click let go at once no longer leaves the
+  PDF panning as the pointer moves with no button held.
+
+### Changed
+
+- The pointer is an open hand where a drag pans, over a PDF with ⌘
+  (Ctrl) held and over an image larger than its window, and a closed
+  hand while panning.
+
 ## [2.4.2] - 2026-11-06
 
 ### Added
