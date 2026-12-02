@@ -5,6 +5,13 @@ All notable changes to prev. Versions follow
 
 ## [Unreleased]
 
+### Added
+
+- Recent files on macOS, as in Preview: right-clicking prev in the Dock
+  lists them, and File > Open Recent shows them with their icons and a
+  Clear Menu item. Files of the moment in the temporary folder are left
+  out.
+
 ### Fixed
 
 - Dragging a zoomed-in image no longer jumps by its scroll position as

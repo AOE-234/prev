@@ -442,7 +442,14 @@ impl Prev {
         prev.apply_motion();
         prev.apply_input_direction();
         #[cfg(target_os = "macos")]
-        prev::menu_macos::install();
+        {
+            prev::menu_macos::install();
+            prev::recents_macos::install_menu(
+                &prev::fl!("menu-open-recent"),
+                &prev::fl!("menu-clear-recent"),
+                0,
+            );
+        }
         prev.reload_omarchy();
         let task = prev.open_paths(paths);
         let system = iced::system::theme().map(Message::SystemTheme);
@@ -499,6 +506,10 @@ impl Prev {
         let mut images = Vec::new();
         for path in paths {
             let path = prev_store::paths::canonical(&path);
+            // Opened again or not, a file goes to the top of the recent
+            // ones, as in Preview.
+            #[cfg(target_os = "macos")]
+            prev::recents_macos::note(&path);
             if let Some(id) = self.window_showing(&path) {
                 tasks.push(tools::bring_forward(id));
                 continue;
