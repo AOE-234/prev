@@ -47,10 +47,14 @@ impl<'a, Message> PageCanvas<'a, Message> {
 #[derive(Default)]
 struct State {
     pressed: bool,
-    /// Where a pan last had the pointer, in window coordinates; set by the
-    /// first move, as the cursor the press comes with is offset by the
-    /// scroll position.
+    /// Where a pan last had the pointer, in window coordinates.
     pan_from: Option<iced::Point>,
+    /// Where the pointer last moved to, in window coordinates, which a pan
+    /// starts from, so the content follows the pointer from the press on.
+    /// The cursor a press comes with is offset by the scroll position.
+    /// `None` until a move since this state was made, when the pan starts
+    /// at its first move instead.
+    pointer: Option<iced::Point>,
     /// Whether a pan is under way, as this canvas last saw; `None` once its
     /// state is made anew, when the viewer's copy says.
     panning: Option<bool>,
@@ -204,6 +208,10 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         // The viewer's copy is a message behind: a press and its release
         // that come together would otherwise leave a pan going.
         let panning = state.panning.unwrap_or(self.viewer.panning());
+        let pointer = state.pointer;
+        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+            state.pointer = Some(*position);
+        }
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 // Always sent: this widget's state is new whenever the
@@ -228,7 +236,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                 if state.modifiers.command() || self.viewer.command() =>
             {
                 if cursor.position_over(*viewport).is_some() {
-                    state.pan_from = None;
+                    state.pan_from = pointer;
                     state.panning = Some(true);
                     shell.publish((self.on_message)(PdfMessage::Panning(true)));
                     shell.capture_event();

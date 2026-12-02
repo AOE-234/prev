@@ -137,10 +137,14 @@ impl<'a, Message> ImageCanvas<'a, Message> {
 struct State {
     /// A drag that pans is under way.
     panning: bool,
-    /// Where that drag last had the pointer, in window coordinates; set by
-    /// the first move, as the cursor the press comes with is offset by the
-    /// scroll position.
+    /// Where that drag last had the pointer, in window coordinates.
     drag_from: Option<iced::Point>,
+    /// Where the pointer last moved to, in window coordinates, which a pan
+    /// starts from, so the content follows the pointer from the press on.
+    /// The cursor a press comes with is offset by the scroll position.
+    /// `None` until a move since this state was made, when the pan starts
+    /// at its first move instead.
+    pointer: Option<iced::Point>,
     /// Image pixel where a selection drag started.
     select_from: Option<(f32, f32)>,
     /// A handle of the selection being dragged: the selection as the drag
@@ -219,6 +223,10 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ImageCanvas<'_, Message
             }
         }
 
+        let pointer = state.pointer;
+        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+            state.pointer = Some(*position);
+        }
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers
@@ -235,7 +243,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ImageCanvas<'_, Message
                         shell.publish((self.on_event)(CanvasEvent::Selection(None)));
                     } else {
                         state.panning = true;
-                        state.drag_from = None;
+                        state.drag_from = pointer;
                     }
                     shell.capture_event();
                 }
