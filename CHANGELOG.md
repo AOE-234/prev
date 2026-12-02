@@ -19,8 +19,8 @@ All notable changes to prev. Versions follow
   instead of panning, and a ⌘-click let go at once no longer leaves the
   PDF panning as the pointer moves with no button held.
 - Two-finger scrolling on a Mac with a Retina display moves the view as
-  far as the fingers, as in Preview, not twice as far; ⌘-scroll zooms as
-  much as before.
+  far as the fingers, as in Preview, not twice as far. ⌘-scroll zooms
+  by as much there as on other displays, half as much as before.
 - Pinching on a Mac trackpad zooms a PDF or an image about the pointer,
   as in Preview; iced, which prev is built on, dropped the gesture.
   Elsewhere, over the sidebar or a slider, a pinch does nothing.

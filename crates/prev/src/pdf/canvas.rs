@@ -80,9 +80,9 @@ fn visible_area(bounds: Rectangle, viewport: &Rectangle) -> Area {
 
 /// Pixels of scrolling that make one zoom step. macOS reports most mice,
 /// not only touchpads, as moving by pixels, a few at a time, so a notch
-/// there is only a handful of them. Those are points there (see the winit
-/// patch), so 1.5 keeps the step of 3 device pixels on a Retina display.
-const PIXELS_PER_ZOOM_STEP: f32 = if cfg!(target_os = "macos") { 1.5 } else { 40.0 };
+/// there is only a handful of them; they are points there, on any display
+/// (see the winit patch).
+const PIXELS_PER_ZOOM_STEP: f32 = if cfg!(target_os = "macos") { 3.0 } else { 40.0 };
 
 /// How many zoom steps a wheel event makes. A mouse wheel moves by whole
 /// lines, and a slow notch reported as a fraction of one still counts for

@@ -127,7 +127,7 @@ keeps to itself:
   held before. iced has no pinch event and drops winit's `PinchGesture`,
   and prev zooms with Command-scroll about the pointer. The scroll is
   sized so the view grows by `1 + magnification` each time, as in
-  Preview, given prev's 1.1 per 3 pixels. It is sent only while prev
+  Preview, given prev's 1.1 per 3 points. It is sent only while prev
   says, through `src/platform/pinch.rs` (new), that the pointer is over
   a page or an image, so a pinch leaves lists and sliders alone.
 - `src/window.rs`: `set_cursor` shows the standard arrow for

@@ -991,7 +991,7 @@ impl WinitView {
     /// about the pointer, as Preview does a pinch; only while prev says the
     /// pointer is over something a pinch zooms (`platform::pinch`), so
     /// lists and sliders elsewhere stay put. The view grows by
-    /// `1 + magnification`, as in Preview: prev zooms by 1.1 for each 1.5
+    /// `1 + magnification`, as in Preview: prev zooms by 1.1 for each 3
     /// points of Command-scroll (`LINE_SCROLL_ZOOM` and
     /// `PIXELS_PER_ZOOM_STEP` in its PDF and image canvases), and iced hands
     /// pixel deltas on as they come. For the scroll Command alone is held,
@@ -1006,7 +1006,7 @@ impl WinitView {
         {
             return;
         }
-        let pixels = 1.5 * factor.ln() / 1.1f64.ln();
+        let pixels = 3.0 * factor.ln() / 1.1f64.ln();
         let held = self.ivars().modifiers.get();
         let changed = held.state() != ModifiersState::SUPER;
         if changed {
