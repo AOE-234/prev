@@ -24,7 +24,7 @@ use super::event::{
 };
 use super::window::WinitWindow;
 use super::DEVICE_ID;
-use crate::dpi::{LogicalPosition, LogicalSize};
+use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use crate::event::{
     DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
     WindowEvent,
@@ -738,11 +738,15 @@ declare_class!(
                 _ => return,
             };
 
+            let magnification = unsafe { event.magnification() };
             self.queue_event(WindowEvent::PinchGesture {
                 device_id: DEVICE_ID,
-                delta: unsafe { event.magnification() },
+                delta: magnification,
                 phase,
             });
+            // iced has no pinch event and drops this one, so prev also sends
+            // the pinch as the Command-scroll it zooms with.
+            self.queue_pinch_as_command_scroll(magnification);
         }
 
         #[method(smartMagnifyWithEvent:)]
@@ -978,6 +982,36 @@ impl WinitView {
         if !self.ivars().modifiers.get().state().is_empty() {
             self.ivars().modifiers.set(Modifiers::default());
             self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
+        }
+    }
+
+    /// Sends a trackpad pinch as a Command-scroll, which prev zooms with
+    /// about the pointer, as Preview does a pinch. The view grows by
+    /// `1 + magnification`, as in Preview: prev zooms by 1.1 for each 3
+    /// pixels of Command-scroll (`LINE_SCROLL_ZOOM` and
+    /// `PIXELS_PER_ZOOM_STEP` in its PDF and image canvases), and iced hands
+    /// pixel deltas on as they come. Command is pressed for the scroll and
+    /// let go after it, unless it was already held, and the view's own
+    /// record of the modifiers is left alone.
+    fn queue_pinch_as_command_scroll(&self, magnification: f64) {
+        let factor = 1.0 + magnification;
+        if magnification == 0.0 || !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let pixels = 3.0 * factor.ln() / 1.1f64.ln();
+        let held = self.ivars().modifiers.get();
+        let added = !held.state().contains(ModifiersState::SUPER);
+        if added {
+            let command = Modifiers::from(held.state() | ModifiersState::SUPER);
+            self.queue_event(WindowEvent::ModifiersChanged(command));
+        }
+        self.queue_event(WindowEvent::MouseWheel {
+            device_id: DEVICE_ID,
+            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, pixels)),
+            phase: TouchPhase::Moved,
+        });
+        if added {
+            self.queue_event(WindowEvent::ModifiersChanged(held));
         }
     }
 

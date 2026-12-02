@@ -15,6 +15,9 @@ All notable changes to prev. Versions follow
   of selecting text, and a ⌘-click let go at once no longer leaves the
   PDF panning as the pointer moves with no button held.
 
+- Pinching on a Mac trackpad zooms a PDF or an image about the pointer,
+  as in Preview; iced, which prev is built on, dropped the gesture.
+
 ### Changed
 
 - The pointer is an open hand where a drag pans, over a PDF with ⌘
