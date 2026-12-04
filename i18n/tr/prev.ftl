@@ -390,6 +390,12 @@ pages-export-stopped = dışa aktarma durdu
 # Under the app name in a window with no file open.
 app-start-hint = Bir PDF, resim, SVG veya Markdown dosyası açın ya da buraya bırakın.
 app-start-open = Aç…
+app-start-recent = Son Kullanılanlar
+app-start-show-all = Tümünü Göster
+app-start-recent-files = Son Kullanılan Dosyalar
+app-start-search = Son kullanılan dosyalarda ara
+app-start-no-matches = Eşleşme yok
+app-changed-while-opening = Bu dosya açılırken değişti, bu yüzden önizlemesinin gösterdiği dosya olmayabilir.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (geliştirme)
 # $kind is one of the app-kind- names below.
@@ -516,6 +522,8 @@ settings-auto-hide-note = Araç çubuğu belgenin üzerinde durur ve işaretçi 
 settings-animations = Animasyonlar
 settings-animations-note = Kayan çubuklar ve paneller, büyüyen iletişim kutuları ve yaylanan düğmeler.
 settings-animations-reduced = Sistem hareketin azaltılmasını istediğinde kapalıdır.
+settings-recent-previews = Son dosyaların önizlemelerini göster
+settings-recent-previews-note = Başlangıç penceresinde her son PDF veya görüntünün küçük bir resmi; ayrı, kısıtlanmış bir yardımcı tarafından yapılır. Kapalıyken satırlar türlerinin kutucuğunu gösterir ve hiçbir son dosya okunmaz.
 settings-corner-radius = Köşe yarıçapı
 settings-corner-radius-note = İletişim kutuları ve yüzen araç çubuğu için.
 # $radius is a whole number of pixels.
@@ -827,8 +835,11 @@ menu-show-all = Tümünü Göster
 menu-quit = prev'den Çık
 menu-file = Dosya
 menu-open = Aç…
+menu-open-recent = Son Kullanılanı Aç
+menu-clear-recent = Menüyü Boşalt
 menu-close = Pencereyi Kapat
 menu-export = Dışa Aktar…
+menu-share = Paylaş
 menu-print = Yazdır…
 menu-edit = Düzen
 menu-undo = Geri Al
@@ -1000,3 +1011,6 @@ assistant-problem-unreachable = prev, { $provider } hizmetine ulaşamadı. Bağl
 assistant-problem-refused = { $model } yanıt vermeyi reddetti.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } yanıt vermedi: { $message }
+
+pdf-look-up = “{ $text }” sözcüğünü sözlükte ara
+pdf-open-link = Bağlantıyı Aç

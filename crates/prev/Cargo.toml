@@ -23,7 +23,8 @@ scramble-ui.workspace = true
 i18n-embed = { version = "0.16", features = ["desktop-requester", "fluent-system"] }
 i18n-embed-fl = "0.10"
 rust-embed = { version = "8", features = ["debug-embed"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+# The image formats the start window previews read the size of.
+image = { version = "0.25", default-features = false, features = ["bmp", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 raw-window-handle = "0.6"
 resvg = "0.46"
 serde = { version = "1", features = ["derive"] }
@@ -33,6 +34,10 @@ tempfile = "3"
 tiff = { version = "0.11", default-features = false, features = ["lzw"] }
 tiny-skia = "0.11"
 toml = "1"
+# Whole characters, for shortening file names to fit.
+unicode-segmentation = "1"
+# One form for accented letters, for searching recent files.
+unicode-normalization = "0.1"
 usvg = "0.46"
 prev-image.workspace = true
 prev-pdf.workspace = true
@@ -59,13 +64,17 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 # The pasteboard, and later the app delegate and printing.
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+sha2 = "0.10"
+futures-timer = "3"
+mupdf = { version = "0.8", default-features = false }
 # iced's own winit, for the files Finder opens (patched, see
 # vendor/PATCHES.md).
 winit = { version = "0.30", default-features = false }
 muda = { version = "0.20", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSPrintInfo", "NSPrintOperation", "NSPrintPanel", "NSPrinter", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSURL", "NSDictionary", "NSGeometry", "NSObjCRuntime", "NSRange", "NSString", "NSUserDefaults"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSPrintInfo", "NSPrintOperation", "NSPrintPanel", "NSPrinter", "NSResponder", "NSSharingService", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSURL", "NSDictionary", "NSGeometry", "NSObjCRuntime", "NSRange", "NSString", "NSUserDefaults", "NSValue"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.15", default-features = false }

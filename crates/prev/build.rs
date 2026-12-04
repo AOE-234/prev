@@ -4,19 +4,31 @@
 //! taskbar and Alt+Tab; other systems take their icons from the desktop
 //! entry.
 
+fn git(args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir("../..")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Where git keeps `name` for this checkout. In a worktree `.git` is a
+/// file, and `HEAD` and the index live elsewhere.
+fn git_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(git(&["rev-parse", "--git-path", name])?);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        std::path::Path::new("../..").join(path)
+    })
+}
+
 /// The commit prev is built from, with `+` when the working tree has
 /// changes: from git, or from a `BUILD` file beside the workspace for
 /// copies of the source without `.git`.
 fn commit() -> String {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir("../..")
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
     match git(&["rev-parse", "--short=7", "HEAD"]) {
         Some(hash) => {
             let dirty = git(&["status", "--porcelain", "--untracked-files=no"])
@@ -56,14 +68,14 @@ fn main() {
     println!("cargo:rustc-env=PREV_COMMIT={}", commit());
     println!("cargo:rustc-env=PREV_BUILT={}", built_at());
     // So the commit and time follow every change, not only these files.
-    for path in [
-        "../../.git/HEAD",
-        "../../.git/index",
-        "../../BUILD",
-        "../../crates",
-        "../../vendor",
-    ] {
-        println!("cargo:rerun-if-changed={path}");
+    // Cargo reruns this script, and so rebuilds prev, on every build when a
+    // watched path does not exist: watch only what is there.
+    let mut watched: Vec<std::path::PathBuf> = ["../../BUILD", "../../crates", "../../vendor"]
+        .map(std::path::PathBuf::from)
+        .into();
+    watched.extend(["HEAD", "index"].into_iter().filter_map(git_path));
+    for path in watched.iter().filter(|path| path.exists()) {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
     println!("cargo:rerun-if-changed=../../packaging/windows/prev.ico");
     // The translations are embedded when prev compiles; a new or changed

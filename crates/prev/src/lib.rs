@@ -19,6 +19,8 @@ pub mod instance;
 #[cfg(windows)]
 #[path = "instance_windows.rs"]
 pub mod instance;
+#[cfg(target_os = "macos")]
+pub mod lookup_macos;
 pub mod markdown;
 pub mod mcp;
 #[cfg(target_os = "macos")]
@@ -27,11 +29,17 @@ pub mod omarchy;
 pub mod paste;
 pub mod pdf;
 pub mod portal;
+pub mod preview_helper;
 pub mod print;
 #[cfg(target_os = "macos")]
 mod print_macos;
 #[cfg(windows)]
 mod print_windows;
+#[cfg(target_os = "macos")]
+pub mod recents_macos;
+pub mod saving;
+#[cfg(target_os = "macos")]
+pub mod share_macos;
 pub mod shortcuts;
 #[cfg(target_os = "macos")]
 pub mod title_bar_macos;

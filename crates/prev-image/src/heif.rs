@@ -48,6 +48,8 @@ type DecodeImage =
 type HandleQuery = unsafe extern "C" fn(*const c_void) -> c_int;
 type ImageSize = unsafe extern "C" fn(*const c_void, c_int) -> c_int;
 type Plane = unsafe extern "C" fn(*const c_void, c_int, *mut c_int) -> *const u8;
+type SetThreads = unsafe extern "C" fn(*mut c_void, c_int);
+type GetThreads = unsafe extern "C" fn(*const c_void) -> c_int;
 
 struct Api {
     context_alloc: Alloc,
@@ -61,6 +63,9 @@ struct Api {
     image_height: ImageSize,
     image_plane: Plane,
     image_release: Free,
+    /// Present from libheif 1.13; older copies decode as they always did.
+    set_max_threads: Option<SetThreads>,
+    get_max_threads: Option<GetThreads>,
     _library: Library,
 }
 
@@ -100,6 +105,14 @@ fn load() -> Option<Api> {
             image_height: *library.get(b"heif_image_get_height\0").ok()?,
             image_plane: *library.get(b"heif_image_get_plane_readonly\0").ok()?,
             image_release: *library.get(b"heif_image_release\0").ok()?,
+            set_max_threads: library
+                .get(b"heif_context_set_max_decoding_threads\0")
+                .ok()
+                .map(|symbol| *symbol),
+            get_max_threads: library
+                .get(b"heif_context_get_max_decoding_threads\0")
+                .ok()
+                .map(|symbol| *symbol),
             _library: library,
         })
     }
@@ -131,7 +144,43 @@ impl Drop for Owned {
     }
 }
 
+/// Threads libheif decodes a photo's tiles with. iPhone photos are grids
+/// of 512-pixel tiles, each decoded on its own; how many run at once
+/// changes only the time taken, never the pixels. On a Mac, as many as
+/// it has cores, up to [`DECODE_THREADS_MAX`]; elsewhere libheif's own
+/// default.
+#[cfg(target_os = "macos")]
+pub fn decode_threads() -> Option<usize> {
+    std::thread::available_parallelism()
+        .ok()
+        .map(|count| count.get().min(DECODE_THREADS_MAX))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn decode_threads() -> Option<usize> {
+    None
+}
+
+/// Chosen by measuring on an 18-core M5 Pro; see `crates/prev-speed`.
+#[cfg(target_os = "macos")]
+const DECODE_THREADS_MAX: usize = 16;
+
+/// libheif's own number of tile decoding threads, if it says.
+pub fn library_default_threads() -> Option<usize> {
+    let get = api().ok()?.get_max_threads?;
+    // SAFETY: a null context asks for the library default.
+    let threads = unsafe { get(std::ptr::null()) };
+    usize::try_from(threads).ok()
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Decoded> {
+    decode_with_threads(bytes, decode_threads())
+}
+
+/// Decodes with at most `threads` tile threads (0 decodes on this thread
+/// alone), or libheif's default with `None` or when the library cannot
+/// be told.
+pub fn decode_with_threads(bytes: &[u8], threads: Option<usize>) -> Result<Decoded> {
     let api = api()?;
     // SAFETY: calls follow libheif's documented sequence; every object is
     // released through `Owned`, and `bytes` outlives the context that reads
@@ -145,6 +194,12 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
             return Err(DecodeError::Invalid(
                 "libheif could not allocate a context".into(),
             ));
+        }
+        if let (Some(set), Some(threads)) = (api.set_max_threads, threads) {
+            set(
+                context.pointer,
+                c_int::try_from(threads).unwrap_or(c_int::MAX),
+            );
         }
         check((api.read_from_memory)(
             context.pointer,
@@ -227,6 +282,59 @@ mod tests {
             Err(DecodeError::Invalid(_) | DecodeError::MissingLibrary(_)) => {}
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// A photo-sized HEIC made by macOS's own encoder decodes to the same
+    /// bytes however many threads decode its tiles.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn more_decoding_threads_give_the_same_pixels() {
+        if !is_available() {
+            eprintln!("libheif is not installed; skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("prev-heif-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("photo.png");
+        let heic = dir.join("photo.heic");
+        let (width, height) = (4032, 3024);
+        let mut seed = 0x2545_f491_u32;
+        let photo = image::RgbImage::from_fn(width, height, |x, y| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let noise = (seed & 31) as u8;
+            image::Rgb([
+                (x * 255 / width) as u8 ^ noise,
+                (y * 255 / height) as u8,
+                ((x + y) % 251) as u8 ^ noise,
+            ])
+        });
+        photo.save(&png).unwrap();
+        let made = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "heic"])
+            .arg(&png)
+            .arg("--out")
+            .arg(&heic)
+            .output();
+        if !made.is_ok_and(|output| output.status.success()) {
+            eprintln!("sips could not make a HEIC; skipped");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let bytes = std::fs::read(&heic).unwrap();
+        let pixels = |threads| {
+            let decoded = decode_with_threads(&bytes, threads).unwrap();
+            let frame = decoded.frames.into_iter().next().unwrap();
+            (frame.width, frame.height, frame.pixels)
+        };
+        let reference = pixels(Some(0));
+        assert_eq!((reference.0, reference.1), (width, height));
+        for threads in [None, Some(1), Some(4), Some(8), Some(16), Some(64)] {
+            assert!(pixels(threads) == reference, "{threads:?} threads");
+        }
+        assert!(decode(&bytes).unwrap().frames[0].pixels == reference.2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

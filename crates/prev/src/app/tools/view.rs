@@ -301,7 +301,7 @@ impl Prev {
     fn pdf_window(&self, id: window::Id) -> Option<&pdf_window::PdfWindow> {
         match &self.windows.get(&id)?.content {
             crate::app::Content::Document(document) => document.pdf.as_deref(),
-            crate::app::Content::Start => None,
+            crate::app::Content::Start(_) => None,
         }
     }
 }

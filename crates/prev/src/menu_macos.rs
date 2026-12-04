@@ -9,6 +9,8 @@
 //! text fields, pages and images as before. Items show the shortcuts in
 //! effect, the settings' `[keys]` included.
 
+pub(crate) mod native;
+
 use std::cell::RefCell;
 use std::sync::Mutex;
 
@@ -30,6 +32,9 @@ static HANDLER: Mutex<Option<Handler>> = Mutex::new(None);
 pub fn set_handler(handler: impl Fn(Action) + Send + 'static) {
     *HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(handler));
     MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+        if crate::pdf::context_macos::handle_event(event.id.as_ref()) {
+            return;
+        }
         let Some(action) = ACTIONS
             .iter()
             .find(|(id, _)| *id == event.id.as_ref())
@@ -73,6 +78,8 @@ const ACTIONS: &[(&str, Action)] = &[
     ("slideshow", Action::Slideshow),
     ("next-page", Action::NextPage),
     ("previous-page", Action::PreviousPage),
+    ("back", Action::Back),
+    ("forward", Action::Forward),
     ("go-to-page", Action::GoToPage),
     ("bookmark", Action::ToggleBookmark),
     ("markup", Action::ShowMarkup),
@@ -240,6 +247,13 @@ pub fn install() {
         Ok(menu) => {
             menu.init_for_nsapp();
             MENU.with(|slot| *slot.borrow_mut() = Some(menu));
+            // AppKit's own submenu, after Open…; made anew with the bar.
+            crate::recents_macos::install_menu(
+                &crate::fl!("menu-open-recent"),
+                &crate::fl!("menu-clear-recent"),
+                0,
+            );
+            crate::share_macos::install_menu(&crate::fl!("menu-share"), &crate::fl!("menu-export"));
         }
         Err(error) => eprintln!("prev: no menu bar: {error}"),
     }
@@ -343,6 +357,9 @@ fn build() -> muda::Result<Menu> {
         fl!("menu-go"),
         true,
         &[
+            &item("back", fl!("menu-back")),
+            &item("forward", fl!("menu-forward")),
+            &separator(),
             &item("next-page", fl!("menu-next-page")),
             &item("previous-page", fl!("menu-previous-page")),
             &item("go-to-page", fl!("menu-go-to-page")),

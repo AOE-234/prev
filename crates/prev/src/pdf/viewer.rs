@@ -14,9 +14,14 @@ use prev_pdf::worker::{DocumentHandle, DocumentInfo, RenderPool, SearchEvent, Ti
 
 use super::layout::{self, Area, Fit, Layout, ViewMode};
 
+/// How many jumps Back remembers.
+const HISTORY: usize = 100;
+
 pub use pages::Pick;
 use prev_pdf::worker::{Edited, PageMarkup, Restructured};
 
+#[cfg(test)]
+mod edit_history_tests;
 pub mod editing;
 pub mod pages;
 pub use editing::{Editing, FieldEdit, TextEdit};
@@ -24,7 +29,27 @@ pub use editing::{Editing, FieldEdit, TextEdit};
 /// Device pixels across a page preview, used until sharp tiles arrive and
 /// for sidebar thumbnails.
 const PREVIEW_WIDTH: f32 = 320.0;
-const TILE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// A link peek's width on screen, in points, and how much of the page it
+/// shows from the link's target down, in page points.
+pub const PEEK_WIDTH: f32 = 400.0;
+const PEEK_DEPTH: f32 = 230.0;
+
+/// A force click's peek at where a link goes, as in Preview: a slice of
+/// the target page from the link's point down, over the page.
+#[derive(Debug, Clone)]
+pub struct Peek {
+    pub page: usize,
+    pub point: Option<Point>,
+    /// The document-space point force-clicked.
+    pub anchor: (f32, f32),
+    /// The slice's size in page points.
+    pub size: (f32, f32),
+    pub image: Option<Handle>,
+    generation: u64,
+}
+/// Render pool priority of a page's text, for selection: after the
+/// visible pages' sharp tiles, which start at 16.
+const TEXT_PRIORITY: u32 = 1024;
 const ZOOM_STEP: f32 = 1.25;
 /// Logical pixels inside the view's edge where a drag starts scrolling.
 const EDGE_ZONE: f32 = 6.0;
@@ -35,6 +60,98 @@ const EDGE_STEP_MAX: f32 = 24.0;
 /// Time between steps of scrolling at the edge: about one frame.
 const EDGE_TICK: Duration = Duration::from_millis(16);
 const LATENCY_SAMPLES: usize = 4096;
+/// How many other zooms' tiles may stand in for a page at once while its
+/// own render.
+const STAND_IN_ZOOMS: usize = 3;
+/// How long a zoom by steps (a pinch, a command-scroll) must stay still
+/// before tiles are drawn at it: a pinch passes through a new zoom on
+/// every frame, and tiles drawn for those are thrown away unseen.
+const ZOOM_STILL: Duration = Duration::from_millis(30);
+/// A tile of a page slower than this to draw, after the page's first, marks
+/// the page as one whose tiles are worth drawing side by side, as a
+/// scanned page's are (some 20 ms each on an M5 Pro, against half a
+/// millisecond for a typed page's).
+const SLOW_TILE: Duration = Duration::from_millis(4);
+/// The same for the page's first tile, which may also load its fonts.
+const SLOW_FIRST_TILE: Duration = Duration::from_millis(15);
+
+/// Tiles are drawn ahead of a scroll by at least this many screens, more
+/// the faster it goes, up to [`AHEAD_MOST`]; and kept this far behind.
+const AHEAD_LEAST: f32 = 1.0;
+const AHEAD_MOST: f32 = 3.0;
+const BEHIND: f32 = 0.5;
+/// Scroll speed, in points a second, that adds one more screen ahead.
+const AHEAD_SPEED: f32 = 3000.0;
+/// Priority of tiles drawn ahead: after every visible tile and preview,
+/// before text.
+/// After everything for the view, its text included: a tile drawn ahead
+/// never holds up one in view.
+const AHEAD_PRIORITY: u32 = 4096;
+/// How long after its last move the view counts as at rest.
+const SCROLL_RESTED: Duration = Duration::from_millis(250);
+
+/// The one thread that draws the tiles of pages with cheap tiles, such as
+/// typed pages, one after another, shared by every window. Drawn side by
+/// side, those tiles mostly wait for each other inside MuPDF: a typed
+/// screen takes 19 ms on one thread and 106 ms on fourteen.
+fn one_at_a_time() -> Arc<RenderPool> {
+    static POOL: std::sync::OnceLock<Arc<RenderPool>> = std::sync::OnceLock::new();
+    Arc::clone(POOL.get_or_init(|| RenderPool::new(1)))
+}
+
+/// How long a page's tiles take to draw, as measured on the one-at-a-time
+/// thread, where they do not wait for each other.
+#[derive(Default)]
+struct TileCost {
+    drawn: std::sync::atomic::AtomicU32,
+    slow: std::sync::atomic::AtomicBool,
+}
+
+impl TileCost {
+    /// Whether the page's tiles are slow, cheap, or not yet known.
+    fn slow(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        if self.slow.load(Ordering::Relaxed) {
+            Some(true)
+        } else if self.drawn.load(Ordering::Relaxed) >= 2 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// A page whose renders are timed into its [`TileCost`].
+struct Timed {
+    display: Arc<dyn PageDisplay>,
+    cost: Arc<TileCost>,
+}
+
+impl PageDisplay for Timed {
+    fn size(&self) -> Size {
+        self.display.size()
+    }
+
+    fn render(&self, scale: f32, area: PixelRect) -> prev_pdf::engine::Result<Bitmap> {
+        use std::sync::atomic::Ordering;
+        let started = Instant::now();
+        let bitmap = self.display.render(scale, area);
+        let took = started.elapsed();
+        let first = self.cost.drawn.fetch_add(1, Ordering::Relaxed) == 0;
+        if took > if first { SLOW_FIRST_TILE } else { SLOW_TILE } {
+            self.cost.slow.store(true, Ordering::Relaxed);
+        }
+        bitmap
+    }
+
+    fn text(&self) -> prev_pdf::engine::Result<TextLayout> {
+        self.display.text()
+    }
+
+    fn search(&self, needle: &str) -> prev_pdf::engine::Result<Vec<Quad>> {
+        self.display.search(needle)
+    }
+}
 
 #[derive(Clone)]
 pub struct SharedDisplay(pub Arc<dyn PageDisplay>);
@@ -97,9 +214,12 @@ pub enum PdfMessage {
     ViewChanged(Area),
     DeviceScale(f32),
     DisplayReady(usize, Option<SharedDisplay>),
-    PreviewReady(usize, Option<Handle>),
-    TileReady(TileKey, Option<(Handle, usize)>),
-    TextReady(usize, Option<Arc<TextLayout>>),
+    /// A page's preview, drawn from the page at this markup generation.
+    PreviewReady(usize, u32, Option<Handle>),
+    /// A tile drawn, or not, for the request with this ticket.
+    TileReady(TileKey, Ticket, Option<(Handle, usize)>),
+    /// A page's text, read from this parsed page.
+    TextReady(usize, SharedDisplay, Option<Arc<TextLayout>>),
     LinksReady(usize, Vec<Link>),
     Zoom(Zoom),
     /// Scroll the view by this much, for a drag that pans.
@@ -114,6 +234,19 @@ pub enum PdfMessage {
     },
     NextPage,
     PreviousPage,
+    /// A force click on a link at this document-space point: a peek at
+    /// where it goes; then its slice, a click into it, or away.
+    Peek {
+        x: f32,
+        y: f32,
+    },
+    PeekReady(u64, Option<Handle>),
+    OpenPeek,
+    FollowLink(LinkTarget),
+    Unpeek,
+    /// Back to where the view was before the last jump, and forward again.
+    Back,
+    Forward,
     /// Shows `point` of `page`, in page points, in the middle of the view,
     /// at `fit` if given.
     Show {
@@ -167,6 +300,8 @@ pub enum PdfMessage {
     Fresh(u64, Box<PdfMessage>),
     /// A step of scrolling while an annotation is dragged at the view's edge.
     EdgeScroll,
+    /// Time to look whether a zoom by steps has come to rest.
+    ZoomStill,
     Restructured(pages::PagesSent, Result<Restructured, String>),
 }
 
@@ -200,6 +335,17 @@ pub struct SearchState {
     pub finished: bool,
 }
 
+/// What this message did to the reading position. Consumed once, after
+/// handling the message, including messages delivered inside Fresh.
+#[derive(Default)]
+enum PageChangeCause {
+    #[default]
+    Neither,
+    Navigated(usize),
+    /// Previous page in the new numbering, or None if it was removed.
+    Relaid(Option<usize>),
+}
+
 pub struct PdfViewer {
     pub handle: DocumentHandle,
     pub info: DocumentInfo,
@@ -208,6 +354,7 @@ pub struct PdfViewer {
     pub fit: Fit,
     pub layout: Layout,
     pub view: Area,
+    page_cause: PageChangeCause,
     pub device_scale: f32,
     /// The page the view is anchored to, for single page modes and fits.
     pub current: usize,
@@ -219,7 +366,36 @@ pub struct PdfViewer {
     thumbnails_waiting: HashSet<usize>,
     tiles: HashMap<TileKey, (Handle, usize, u64)>,
     tile_bytes: usize,
+    /// This window's place in the tile memory the windows share.
+    _tile_share: super::tile_budget::Share,
     tiles_in_flight: HashMap<TileKey, (Ticket, Instant)>,
+    /// Those of them sent to the one-at-a-time thread.
+    serial_in_flight: HashSet<TileKey>,
+    /// Those of them drawn ahead of a scroll, not yet in view.
+    ahead_in_flight: HashSet<TileKey>,
+    /// The scroll's speed, in points a second, down positive, and when
+    /// the view last moved.
+    scroll_speed: f32,
+    scrolled_at: Option<Instant>,
+    /// How long each page's tiles take, by page.
+    tile_costs: HashMap<usize, Arc<TileCost>>,
+    /// Edits sent so far, numbering each; and for each page the number of
+    /// the latest edit shown, so an older edit's late reply cannot put an
+    /// earlier look of the page back.
+    edits_sent: u64,
+    edits_shown: HashMap<usize, u64>,
+    /// Cancelled when the viewer goes, so its previews and text still
+    /// queued are skipped.
+    alive: Ticket,
+    /// Whether the last page measured had slow tiles: pages not yet
+    /// measured start the same way, so a scanned packet pays for finding
+    /// out only once.
+    slow_pages: bool,
+    /// While a zoom by steps moves: when it last moved, and the render
+    /// scale it rested at before, whose tiles stand in meanwhile.
+    zooming: Option<(Instant, u32)>,
+    /// A [`PdfMessage::ZoomStill`] is on its way.
+    zoom_timer: bool,
     /// Request to arrival time of recent tiles, for benchmarks.
     pub tile_latencies: VecDeque<Duration>,
     use_clock: u64,
@@ -227,10 +403,18 @@ pub struct PdfViewer {
     texts_requested: HashSet<usize>,
     pub links: HashMap<usize, Vec<Link>>,
     links_requested: HashSet<usize>,
+    /// Where the view was before each jump, for Back, and where Back came
+    /// from, for Forward: a page and the point of it at the view's corner.
+    back: Vec<(usize, Point)>,
+    forward: Vec<(usize, Point)>,
+    pub peek: Option<Peek>,
+    peeks: u64,
     pub selection: Option<TextSelection>,
     press: Option<(f32, f32)>,
     dragged: bool,
-    pending_copy: bool,
+    /// The selection a text Copy was asked for, waiting for its pages'
+    /// text; what is selected later does not change what it copies.
+    pending_copy: Option<TextSelection>,
     /// A zoom and a point of the first page, as fractions of its size, to
     /// centre once the view's real size is known.
     pub pending_view: Option<(f32, (f32, f32))>,
@@ -257,6 +441,17 @@ pub struct PdfViewer {
     /// An area outlined for a moment, as an agent points at it: its page,
     /// rectangle in page points and number.
     pub pointed: Option<(usize, Rect, u64)>,
+}
+
+impl Drop for PdfViewer {
+    /// Work still queued for a closed viewer is skipped, so it cannot hold
+    /// up other windows on the shared workers.
+    fn drop(&mut self) {
+        self.alive.cancel();
+        for (ticket, _) in self.tiles_in_flight.values() {
+            ticket.cancel();
+        }
+    }
 }
 
 impl PdfViewer {
@@ -290,6 +485,7 @@ impl PdfViewer {
             fit,
             layout,
             view,
+            page_cause: PageChangeCause::Neither,
             device_scale: 1.0,
             current: 0,
             displays: HashMap::new(),
@@ -299,17 +495,33 @@ impl PdfViewer {
             thumbnails_waiting: HashSet::new(),
             tiles: HashMap::new(),
             tile_bytes: 0,
+            _tile_share: super::tile_budget::Share::new(),
             tiles_in_flight: HashMap::new(),
+            serial_in_flight: HashSet::new(),
+            ahead_in_flight: HashSet::new(),
+            scroll_speed: 0.0,
+            scrolled_at: None,
+            tile_costs: HashMap::new(),
+            edits_sent: 0,
+            edits_shown: HashMap::new(),
+            alive: Ticket::new(),
+            slow_pages: false,
+            zooming: None,
+            zoom_timer: false,
             tile_latencies: VecDeque::new(),
             use_clock: 0,
             texts: HashMap::new(),
             texts_requested: HashSet::new(),
             links: HashMap::new(),
             links_requested: HashSet::new(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            peek: None,
+            peeks: 0,
             selection: None,
             press: None,
             dragged: false,
-            pending_copy: false,
+            pending_copy: None,
             pending_view: None,
             edge: None,
             edge_ticking: false,
@@ -385,7 +597,21 @@ impl PdfViewer {
     /// Tiles of `page` drawn at other zooms, which stand in while the
     /// current zoom's render: each with its pixels and its device pixels
     /// per point, the nearest zoom last, to lie on top.
+    ///
+    /// Only the [`STAND_IN_ZOOMS`] zooms that cover most of the page stand
+    /// in. A pinch passes through a new zoom on every frame and each leaves
+    /// a few tiles behind; with room in memory for thousands of tiles,
+    /// drawing all of them, one over another, on every frame of the next
+    /// zoom is what made zooming stutter.
     pub fn stand_in_tiles(&self, page: usize) -> Vec<(PixelRect, f32, &Handle)> {
+        self.stand_ins(page)
+            .into_iter()
+            .map(|(_, pixels, scale, handle)| (pixels, scale as f32 / 1000.0, handle))
+            .collect()
+    }
+
+    /// The tiles [`Self::stand_in_tiles`] draws, with their keys.
+    fn stand_ins(&self, page: usize) -> Vec<(TileKey, PixelRect, u32, &Handle)> {
         let generation = self.generation(page);
         let scale = scale_key(self.render_scale());
         let distance = |key: &TileKey| (key.scale as f32 / scale as f32).ln().abs();
@@ -405,13 +631,26 @@ impl PdfViewer {
                     width: *width,
                     height: *height,
                 };
-                Some((distance(key), pixels, key.scale as f32 / 1000.0, handle))
+                Some((distance(key), pixels, key.scale, handle, *key))
             })
             .collect();
+        // How much of the page each zoom's tiles cover, in square points.
+        let mut cover: HashMap<u32, f64> = HashMap::new();
+        for (_, pixels, scale, _, _) in &tiles {
+            let per_point = f64::from(*scale) / 1000.0;
+            *cover.entry(*scale).or_default() +=
+                f64::from(pixels.width) * f64::from(pixels.height) / (per_point * per_point);
+        }
+        if cover.len() > STAND_IN_ZOOMS {
+            let mut fullest: Vec<(u32, f64)> = cover.into_iter().collect();
+            fullest.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            fullest.truncate(STAND_IN_ZOOMS);
+            tiles.retain(|(_, _, scale, _, _)| fullest.iter().any(|(kept, _)| kept == scale));
+        }
         tiles.sort_by(|a, b| b.0.total_cmp(&a.0));
         tiles
             .into_iter()
-            .map(|(_, pixels, scale, handle)| (pixels, scale, handle))
+            .map(|(_, pixels, scale, handle, key)| (key, pixels, scale, handle))
             .collect()
     }
 
@@ -449,43 +688,74 @@ impl PdfViewer {
             .unwrap_or_else(|| (page + 1).to_string())
     }
 
-    fn relayout(&mut self) {
+    /// Only a settled vertical reading position can be carried across
+    /// title strips. Resizing such a view should keep its left margin too.
+    ///
+    /// Pages of any widths, and a view zoomed in or scrolled sideways,
+    /// may carry it, as long as every page lies across the view sideways
+    /// by at least half of its own width or of the view's, whichever is
+    /// less: wherever the reader goes up or down from there, there is
+    /// paper in view, never a stretch of empty margin beside the pages.
+    pub(super) fn can_keep_place(&self) -> bool {
+        let view = self.view;
+        let layout = &self.layout;
+        self.mode == ViewMode::Continuous
+            && self.pending_view.is_none()
+            && self.selected_pages.is_empty()
+            && view.width > 0.0
+            && view.height > 0.0
+            && view.y <= layout.content.height - view.height - 1.0
+            && layout.pages.iter().all(|page| {
+                page.is_some_and(|page| {
+                    let across = page.right().min(view.right()) - page.x.max(view.x);
+                    across >= 0.5 * page.width.min(view.width)
+                })
+            })
+            && layout
+                .hit_nearest(view.x, view.y)
+                .and_then(|(page, _)| layout.page_area(page))
+                .is_some_and(|page| page.bottom() - view.y >= 1.0)
+    }
+
+    fn relayout(&mut self, page: usize) {
         let viewport = size_of(&self.view);
-        let zoom = layout::resolve_zoom(
-            self.fit,
-            self.mode,
-            &self.info.page_sizes,
-            self.current,
-            viewport,
-        );
-        self.layout = layout::layout(
-            self.mode,
-            &self.info.page_sizes,
-            self.current,
-            zoom,
-            viewport,
-        );
+        let zoom = layout::resolve_zoom(self.fit, self.mode, &self.info.page_sizes, page, viewport);
+        self.layout = layout::layout(self.mode, &self.info.page_sizes, page, zoom, viewport);
     }
 
     pub fn update(&mut self, message: PdfMessage) -> Task<PdfMessage> {
+        let previous = self.view;
+        let page_count = self.page_count();
+        let task = self.handle_message(message);
+        let cause = std::mem::take(&mut self.page_cause);
+        self.settle_page(cause, previous);
+        if self.page_count() < page_count {
+            self.prune_history_after_removal();
+        }
+        task
+    }
+
+    fn handle_message(&mut self, message: PdfMessage) -> Task<PdfMessage> {
         match message {
             PdfMessage::ViewChanged(view) => {
                 let resized = (view.width, view.height) != (self.view.width, self.view.height);
+                let keep_left = resized && view.x == 0.0 && self.can_keep_place();
+                self.note_scroll(&view, resized);
                 self.view = view;
                 if let Some((zoom, fraction)) = self.pending_view.take() {
                     self.center_on(zoom, fraction);
                     return self.schedule();
                 }
+                // A thumbnail selection follows the installed viewer: only a
+                // viewport report ranks pages, over the pre-resize rectangles.
                 if self.mode == ViewMode::Continuous
-                    && let Some(page) = self.layout.current_page(&self.view)
+                    && !self.selected_pages.is_empty()
+                    && let Some(&page) = self.layout.visible_pages(&view).first()
                 {
                     self.current = page;
                 }
-                // A fit takes the new size; a zoom stays as it is, but the
-                // pages are laid out again in the new width, or a window
-                // leaving fullscreen keeps the fullscreen's wide margins.
                 if resized {
-                    self.keep_position(|viewer| viewer.relayout());
+                    self.keep_position(keep_left);
                 }
                 self.schedule()
             }
@@ -498,8 +768,10 @@ impl PdfViewer {
                     self.displays_requested.remove(&page);
                     return Task::none();
                 };
-                self.displays.insert(page, Arc::clone(&display));
-                let copy_text = if self.pending_copy {
+                // A page an edit has replaced meanwhile keeps the edited
+                // look: this parse is of the page before it.
+                let display = Arc::clone(self.displays.entry(page).or_insert(display));
+                let copy_text = if self.pending_copy.is_some() {
                     self.request_text(page, &display)
                 } else {
                     Task::none()
@@ -509,9 +781,23 @@ impl PdfViewer {
                 } else {
                     Task::none()
                 };
-                Task::batch([copy_text, thumbnail, self.schedule()])
+                let peek = if self
+                    .peek
+                    .as_ref()
+                    .is_some_and(|peek| peek.page == page && peek.image.is_none())
+                {
+                    self.render_peek(&display)
+                } else {
+                    Task::none()
+                };
+                Task::batch([copy_text, thumbnail, peek, self.schedule()])
             }
-            PdfMessage::PreviewReady(page, handle) => {
+            // A preview of the page from before an edit does not replace
+            // the edited one, nor count as it.
+            PdfMessage::PreviewReady(page, generation, _) if generation != self.generation(page) => {
+                Task::none()
+            }
+            PdfMessage::PreviewReady(page, _, handle) => {
                 if let Some(handle) = handle {
                     self.previews.insert(page, handle);
                 } else {
@@ -519,58 +805,44 @@ impl PdfViewer {
                 }
                 Task::none()
             }
-            PdfMessage::TileReady(key, result) => {
-                if let Some((_, requested)) = self.tiles_in_flight.remove(&key) {
-                    if self.tile_latencies.len() == LATENCY_SAMPLES {
-                        self.tile_latencies.pop_front();
-                    }
-                    self.tile_latencies.push_back(requested.elapsed());
-                }
-                if let Some((handle, bytes)) = result {
-                    // The page's previous look is no longer needed here.
-                    if let Some(previous) = key.generation.checked_sub(1)
-                        && let Some((_, old_bytes, _)) = self.tiles.remove(&TileKey {
-                            generation: previous,
-                            ..key
-                        })
-                    {
-                        self.tile_bytes -= old_bytes;
-                    }
-                    self.use_clock += 1;
-                    self.tile_bytes += bytes;
-                    self.tiles.insert(key, (handle, bytes, self.use_clock));
-                    self.evict_tiles();
-                }
-                self.settle_lift();
-                Task::none()
-            }
-            PdfMessage::TextReady(page, text) => {
-                match text {
-                    Some(text) => {
-                        self.texts.insert(page, text);
-                    }
-                    None => {
-                        self.texts_requested.remove(&page);
-                    }
-                }
-                if self.pending_copy {
-                    return self.copy_selection();
-                }
-                Task::none()
-            }
+            PdfMessage::TileReady(key, ticket, result) => self.tile_ready(key, &ticket, result),
+            PdfMessage::TextReady(page, read_from, text) => self.text_ready(page, &read_from, text),
             PdfMessage::LinksReady(page, links) => {
                 self.links.insert(page, links);
                 Task::none()
             }
             PdfMessage::Zoom(zoom) => self.zoom(zoom),
+            PdfMessage::ZoomStill => self.zoom_still(),
             // The window scrolls the view for it.
             PdfMessage::Pan { .. } => Task::none(),
             PdfMessage::SetMode(mode) => {
                 self.mode = mode;
-                self.keep_position(|viewer| viewer.relayout());
+                self.keep_position(false);
                 self.schedule()
             }
-            PdfMessage::GoTo { page, point } => self.go_to(page, point),
+            PdfMessage::GoTo { page, point } => self.jump(page, point),
+            PdfMessage::Peek { x, y } => self.start_peek(x, y),
+            PdfMessage::PeekReady(generation, image) => {
+                if let Some(peek) = &mut self.peek
+                    && peek.generation == generation
+                {
+                    match image {
+                        Some(image) => peek.image = Some(image),
+                        None => self.peek = None,
+                    }
+                }
+                Task::none()
+            }
+            PdfMessage::OpenPeek => match self.peek.take() {
+                Some(peek) => self.jump(peek.page, peek.point),
+                None => Task::none(),
+            },
+            PdfMessage::Unpeek => {
+                self.peek = None;
+                Task::none()
+            }
+            PdfMessage::Back => self.travel(true),
+            PdfMessage::Forward => self.travel(false),
             PdfMessage::Show { page, point, fit } => self.show(page, point, fit),
             PdfMessage::PointAt {
                 page,
@@ -597,9 +869,10 @@ impl PdfViewer {
             PdfMessage::NextPage => self.step_page(1),
             PdfMessage::PreviousPage => self.step_page(-1),
             PdfMessage::ScrollBy { dx, dy } => {
-                self.scroll_to(self.view.x + dx, self.view.y + dy);
+                self.scroll_by(dx, dy);
                 self.schedule()
             }
+            PdfMessage::FollowLink(target) => self.follow_link(target),
             PdfMessage::Press { x, y, clicks } => self.press(x, y, clicks),
             PdfMessage::Drag { x, y } => {
                 self.drag(x, y);
@@ -646,7 +919,9 @@ impl PdfViewer {
             }
             PdfMessage::NextMatch => self.step_match(1),
             PdfMessage::PreviousMatch => self.step_match(-1),
-            PdfMessage::Fresh(epoch, message) if epoch == self.epoch => self.update(*message),
+            PdfMessage::Fresh(epoch, message) if epoch == self.epoch => {
+                self.handle_message(*message)
+            }
             PdfMessage::Fresh(..) => Task::none(),
             PdfMessage::Restructured(sent, result) => self.restructured(sent, result),
         }
@@ -654,15 +929,18 @@ impl PdfViewer {
 
     /// Runs a relayout while keeping the point at the top-left of the view
     /// (or the page start in single page modes) in place.
-    fn keep_position(&mut self, change: impl FnOnce(&mut Self)) {
+    fn keep_position(&mut self, keep_left: bool) {
+        self.page_cause = PageChangeCause::Relaid(Some(self.current));
         let anchor = self.layout.hit_nearest(self.view.x, self.view.y);
-        change(self);
+        self.relayout(self.current);
         if let Some((page, point)) = anchor {
             // Continuous and two-page views scroll through every page, so
             // they keep the point; a single page shows from its top.
             if self.mode != ViewMode::SinglePage {
                 if let Some((x, y)) = self.layout.to_document(page, point) {
-                    self.scroll_to(x, y);
+                    // At the left edge, hit_nearest returns a point on
+                    // the paper. Preserve the gutter the reader also saw.
+                    self.scroll_to(if keep_left { 0.0 } else { x }, y);
                 }
             } else {
                 self.scroll_to(0.0, 0.0);
@@ -676,8 +954,9 @@ impl PdfViewer {
         let Some(size) = self.info.page_sizes.first().copied() else {
             return;
         };
+        self.page_cause = PageChangeCause::Relaid(Some(self.current));
         self.fit = Fit::Zoom(zoom);
-        self.relayout();
+        self.relayout(self.current);
         let point = Point::new(fraction.0 * size.width, fraction.1 * size.height);
         if let Some((x, y)) = self.layout.to_document(0, point) {
             self.scroll_to(x - self.view.width / 2.0, y - self.view.height / 2.0);
@@ -749,7 +1028,7 @@ impl PdfViewer {
         };
         let (dx, dy) = self.edge_velocity(x, y);
         let before = (self.view.x, self.view.y);
-        self.scroll_to(before.0 + dx, before.1 + dy);
+        self.scroll_by(dx, dy);
         let (moved_x, moved_y) = (self.view.x - before.0, self.view.y - before.1);
         if moved_x == 0.0 && moved_y == 0.0 {
             return Task::none();
@@ -764,18 +1043,100 @@ impl PdfViewer {
         ])
     }
 
+    fn clamped_view(&self, x: f32, y: f32) -> Area {
+        Area {
+            x: x.clamp(0.0, (self.layout.content.width - self.view.width).max(0.0)),
+            y: y.clamp(
+                0.0,
+                (self.layout.content.height - self.view.height).max(0.0),
+            ),
+            ..self.view
+        }
+    }
+
     fn scroll_to(&mut self, x: f32, y: f32) {
-        let x = x.clamp(0.0, (self.layout.content.width - self.view.width).max(0.0));
-        let y = y.clamp(
-            0.0,
-            (self.layout.content.height - self.view.height).max(0.0),
+        self.view = self.clamped_view(x, y);
+        self.requests.push(Request::ScrollTo {
+            x: self.view.x,
+            y: self.view.y,
+        });
+    }
+
+    fn scroll_by(&mut self, dx: f32, dy: f32) {
+        self.scroll_to(self.view.x + dx, self.view.y + dy);
+    }
+
+    /// The counter itself retains an explicit destination until a real
+    /// scroll or a relayout that leaves too little of the page visible.
+    fn settle_page(&mut self, cause: PageChangeCause, previous: Area) {
+        if self.mode != ViewMode::Continuous || !self.selected_pages.is_empty() {
+            return;
+        }
+        let view = self.clamped_view(self.view.x, self.view.y);
+        let preferred = match cause {
+            PageChangeCause::Navigated(page) => Some(page),
+            PageChangeCause::Relaid(previous_page) => previous_page,
+            PageChangeCause::Neither if !self.view.moved_from(&previous) => Some(self.current),
+            PageChangeCause::Neither => None,
+        };
+        let meaningful = |page| {
+            self.layout
+                .page_area(page)
+                .is_some_and(|area| area.meaningfully_visible(&view))
+        };
+        if let Some(page) = preferred
+            .filter(|&page| meaningful(page))
+            .or_else(|| self.layout.current_page(&view))
+        {
+            self.current = page;
+        }
+        debug_assert!(
+            meaningful(self.current)
+                || self
+                    .layout
+                    .current_page(&view)
+                    .is_none_or(|best| best == self.current)
         );
-        self.view.x = x;
-        self.view.y = y;
-        self.requests.push(Request::ScrollTo { x, y });
+    }
+
+    pub(super) fn selection_cleared(&mut self) {
+        self.settle_page(PageChangeCause::Relaid(Some(self.current)), self.view);
+    }
+
+    /// Single pages and spreads retain the installed assistant's ranking.
+    pub fn assistant_page(&self) -> usize {
+        if self.mode == ViewMode::Continuous {
+            self.current
+        } else {
+            self.layout
+                .visible_pages(&self.view)
+                .first()
+                .copied()
+                .unwrap_or(self.current)
+        }
+    }
+
+    fn navigate_to(&mut self, page: usize) {
+        if self.mode == ViewMode::Continuous && self.selected_pages.is_empty() {
+            self.page_cause = PageChangeCause::Navigated(page);
+        } else {
+            self.current = page;
+        }
     }
 
     fn zoom(&mut self, zoom: Zoom) -> Task<PdfMessage> {
+        self.page_cause = PageChangeCause::Relaid(Some(self.current));
+        let timer = if matches!(zoom, Zoom::By { .. }) {
+            let rested = match self.zooming {
+                Some((_, rested)) => rested,
+                None => scale_key(self.render_scale()),
+            };
+            self.zooming = Some((Instant::now(), rested));
+            self.zoom_timer(ZOOM_STILL)
+        } else {
+            self.zooming = None;
+            Task::none()
+        };
         let center = (self.view.width / 2.0, self.view.height / 2.0);
         let (fit, anchor) = match zoom {
             Zoom::In => (Fit::Zoom(self.layout.zoom * ZOOM_STEP), center),
@@ -790,12 +1151,51 @@ impl PdfViewer {
             .layout
             .hit_nearest(self.view.x + anchor.0, self.view.y + anchor.1);
         self.fit = fit;
-        self.relayout();
+        self.relayout(self.current);
         if let Some((page, point)) = before
             && let Some((x, y)) = self.layout.to_document(page, point)
         {
             self.scroll_to(x - anchor.0, y - anchor.1);
         }
+        Task::batch([self.schedule(), timer])
+    }
+
+    /// Sends [`PdfMessage::ZoomStill`] after `wait`, unless one is already
+    /// on its way.
+    fn zoom_timer(&mut self, wait: Duration) -> Task<PdfMessage> {
+        if self.zoom_timer {
+            return Task::none();
+        }
+        self.zoom_timer = true;
+        Task::perform(
+            crate::image::editor::spawn(move || std::thread::sleep(wait)),
+            |_| PdfMessage::ZoomStill,
+        )
+    }
+
+    /// Once a zoom by steps has been still for [`ZOOM_STILL`]: drops the
+    /// tiles of the zooms it passed through, keeping this zoom's and the
+    /// one it rested at before, and draws this one.
+    fn zoom_still(&mut self) -> Task<PdfMessage> {
+        self.zoom_timer = false;
+        let Some((moved, rested)) = self.zooming else {
+            return Task::none();
+        };
+        let still = moved.elapsed();
+        if still < ZOOM_STILL {
+            return self.zoom_timer(ZOOM_STILL - still);
+        }
+        self.zooming = None;
+        let scale = scale_key(self.render_scale());
+        let mut freed = 0;
+        self.tiles.retain(|key, (_, bytes, _)| {
+            let keep = key.scale == scale || key.scale == rested;
+            if !keep {
+                freed += *bytes;
+            }
+            keep
+        });
+        self.tile_bytes -= freed;
         self.schedule()
     }
 
@@ -803,9 +1203,9 @@ impl PdfViewer {
         if page >= self.page_count() {
             return Task::none();
         }
-        self.current = page;
+        self.navigate_to(page);
         if self.mode != ViewMode::Continuous {
-            self.relayout();
+            self.relayout(self.current);
         }
         let point = point.unwrap_or_default();
         if let Some((x, y)) = self.layout.to_document(page, point) {
@@ -826,11 +1226,11 @@ impl PdfViewer {
         if page >= self.page_count() {
             return Task::none();
         }
-        self.current = page;
+        self.navigate_to(page);
         if let Some(fit) = fit {
             self.fit = fit;
         }
-        self.relayout();
+        self.relayout(page);
         if let Some((x, y)) = self.layout.to_document(page, point) {
             self.scroll_to(x - self.view.width / 2.0, y - self.view.height / 2.0);
         }
@@ -841,7 +1241,7 @@ impl PdfViewer {
     fn reveal(&mut self, page: usize, rect: Rect) {
         if self.mode != ViewMode::Continuous && self.current != page {
             self.current = page;
-            self.relayout();
+            self.relayout(self.current);
         }
         let corner = |x, y| self.layout.to_document(page, Point::new(x, y));
         let (Some(top_left), Some(bottom_right)) =
@@ -849,6 +1249,9 @@ impl PdfViewer {
         else {
             return;
         };
+        if self.mode == ViewMode::Continuous && self.selected_pages.is_empty() {
+            self.page_cause = PageChangeCause::Navigated(page);
+        }
         let visible = self.view.contains(top_left.0, top_left.1)
             && self.view.contains(bottom_right.0, bottom_right.1);
         if !visible {
@@ -863,6 +1266,119 @@ impl PdfViewer {
         }
     }
 
+    /// Peeks at where the link at a document-space point goes, if it goes
+    /// to a page of this document.
+    fn start_peek(&mut self, x: f32, y: f32) -> Task<PdfMessage> {
+        let Some(LinkTarget::Page { index, point }) = self.link_at(x, y) else {
+            return Task::none();
+        };
+        if index >= self.page_count() {
+            return Task::none();
+        }
+        self.peeks += 1;
+        self.peek = Some(Peek {
+            page: index,
+            point,
+            anchor: (x, y),
+            size: (0.0, 0.0),
+            image: None,
+            generation: self.peeks,
+        });
+        match self.displays.get(&index).cloned() {
+            Some(display) => self.render_peek(&display),
+            None => self.ensure_display(index),
+        }
+    }
+
+    /// Renders the peek's slice, sharp at the screen's scale.
+    fn render_peek(&mut self, display: &Arc<dyn PageDisplay>) -> Task<PdfMessage> {
+        let size = display.size();
+        let device_scale = self.device_scale;
+        let Some(peek) = &mut self.peek else {
+            return Task::none();
+        };
+        let depth = PEEK_DEPTH.min(size.height);
+        let target = peek.point.map_or(0.0, |point| point.y);
+        let top = (target - 12.0).clamp(0.0, (size.height - depth).max(0.0));
+        let scale = PEEK_WIDTH * device_scale / size.width.max(1.0);
+        let (width, height) = prev_pdf::engine::page_pixels(size, scale);
+        let y = (top * scale).floor() as u32;
+        let area = PixelRect {
+            x: 0,
+            y: y as i32,
+            width,
+            height: ((depth * scale).ceil() as u32).min(height.saturating_sub(y)),
+        };
+        peek.size = (size.width, area.height as f32 / scale);
+        let generation = peek.generation;
+        let receiver = self
+            .pool
+            .render(Arc::clone(display), scale, area, 0, self.alive.clone());
+        self.current(receiver, move |result| {
+            PdfMessage::PeekReady(
+                generation,
+                result
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|bitmap| to_handle(bitmap).0),
+            )
+        })
+    }
+
+    /// Where the view is: the current page, and the point of it at the
+    /// view's top left corner, in page points, which may lie in the gap
+    /// above it.
+    fn here(&self) -> Option<(usize, Point)> {
+        let point = self
+            .layout
+            .to_page(self.current, self.view.x, self.view.y)?;
+        Some((self.current, point))
+    }
+
+    /// Goes to `point` of `page`, remembering where the view was, for Back.
+    fn jump(&mut self, page: usize, point: Option<Point>) -> Task<PdfMessage> {
+        if page < self.page_count()
+            && let Some(here) = self.here()
+        {
+            if self.back.len() >= HISTORY {
+                self.back.remove(0);
+            }
+            self.back.push(here);
+            self.forward.clear();
+        }
+        self.go_to(page, point)
+    }
+
+    pub(super) fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub(super) fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    /// Back to where the view was before the last jump, or forward again.
+    fn travel(&mut self, back: bool) -> Task<PdfMessage> {
+        let here = self.here();
+        let (from, to) = if back {
+            (&mut self.back, &mut self.forward)
+        } else {
+            (&mut self.forward, &mut self.back)
+        };
+        let Some((page, point)) = from.pop() else {
+            return Task::none();
+        };
+        to.extend(here);
+        self.navigate_to(page);
+        if self.mode != ViewMode::Continuous {
+            self.relayout(self.current);
+        }
+        if let Some((x, y)) = self.layout.to_document(page, point) {
+            self.scroll_to(x, y);
+        }
+        self.schedule()
+    }
+
     fn step_page(&mut self, step: i64) -> Task<PdfMessage> {
         // Two pages steps a pair at a time, from its left page.
         let current = self.current as i64;
@@ -875,6 +1391,84 @@ impl PdfViewer {
     }
 
     /// Renders what the view needs, cancels what it no longer needs.
+    /// Where other work on `page` goes, its preview and text: with its
+    /// tiles on the one-at-a-time thread unless the page is known to be
+    /// slow, as scans are. Side by side with the tiles of a typed page it
+    /// would only hold them up, all waiting on MuPDF in turn.
+    fn pool_for(&self, page: usize) -> Arc<RenderPool> {
+        let slow = self
+            .tile_costs
+            .get(&page)
+            .and_then(|cost| cost.slow())
+            .unwrap_or(self.slow_pages);
+        if slow {
+            Arc::clone(&self.pool)
+        } else {
+            self.serial_pool()
+        }
+    }
+
+    /// The worker that draws this viewer's cheap pages one at a time.
+    pub(crate) fn serial_pool(&self) -> Arc<RenderPool> {
+        one_at_a_time()
+    }
+
+    /// Follows the scroll's speed and direction from each move of the view.
+    fn note_scroll(&mut self, view: &Area, resized: bool) {
+        let now = Instant::now();
+        let moved = view.y - self.view.y;
+        if resized || moved == 0.0 {
+            return;
+        }
+        let speed = match self.scrolled_at {
+            Some(at) if now.duration_since(at) < SCROLL_RESTED => {
+                let seconds = now.duration_since(at).as_secs_f32().max(0.001);
+                let instant = moved / seconds;
+                // A reversal is followed at once; otherwise smoothed.
+                if instant.signum() == self.scroll_speed.signum() {
+                    0.5 * self.scroll_speed + 0.5 * instant
+                } else {
+                    instant
+                }
+            }
+            // A first move after rest: its direction, at reading speed.
+            _ => moved.signum() * 500.0,
+        };
+        self.scroll_speed = speed;
+        self.scrolled_at = Some(now);
+    }
+
+    /// The part of the document whose tiles are drawn ahead of the view:
+    /// the view stretched in the scroll's direction by a screen or more,
+    /// more the faster it goes, and a little the other way. Down when the
+    /// view has not moved.
+    pub fn ahead_area(&self) -> Area {
+        // Once the view has rested, one screen in the last direction.
+        let moving = self
+            .scrolled_at
+            .is_some_and(|at| at.elapsed() < SCROLL_RESTED);
+        let speed = if moving {
+            self.scroll_speed
+        } else {
+            self.scroll_speed.signum() * f32::MIN_POSITIVE
+        };
+        let screens = (AHEAD_LEAST + speed.abs() / AHEAD_SPEED).min(AHEAD_MOST);
+        let (above, below) = if speed < 0.0 {
+            (screens, BEHIND)
+        } else {
+            (BEHIND, screens)
+        };
+        let height = self.view.height;
+        let top = (self.view.y - above * height).max(0.0);
+        let bottom = (self.view.y + height + below * height).min(self.layout.content.height);
+        Area {
+            x: self.view.x,
+            y: top,
+            width: self.view.width,
+            height: (bottom - top).max(0.0),
+        }
+    }
+
     pub fn schedule(&mut self) -> Task<PdfMessage> {
         let mut tasks = Vec::new();
         let visible = self.layout.visible_pages(&self.view);
@@ -901,6 +1495,10 @@ impl PdfViewer {
 
         let scale = self.render_scale();
         let mut wanted_tiles = HashSet::new();
+        // While a zoom moves, nothing new is drawn: its stand-ins show.
+        let moving = self.zooming.is_some();
+        self.serial_in_flight
+            .retain(|key| self.tiles_in_flight.contains_key(key));
         for (order, &page) in visible.iter().enumerate() {
             let Some(display) = self.displays.get(&page).cloned() else {
                 continue;
@@ -910,27 +1508,75 @@ impl PdfViewer {
             let Some(area) = self.layout.page_area(page) else {
                 continue;
             };
+            // Cheap tiles go one at a time, slow ones side by side; a page
+            // not yet measured goes as the last one measured did.
+            let cost = Arc::clone(self.tile_costs.entry(page).or_default());
+            let known = cost.slow();
+            if let Some(slow) = known {
+                self.slow_pages = slow;
+            }
             for tile in layout::visible_tiles(&area, &self.view, self.device_scale) {
                 let key = self.tile_key(page, &tile);
+                let serial = self.goes_serial(&key, known);
                 wanted_tiles.insert(key);
+                // A tile drawn ahead that the view has reached is no longer
+                // the first to give way, and if still waiting for a worker
+                // is moved up among the view's own.
+                let was_ahead = self.ahead_in_flight.remove(&key);
                 if let Some(entry) = self.tiles.get_mut(&key) {
                     self.use_clock += 1;
                     entry.2 = self.use_clock;
                     continue;
                 }
-                if self.tiles_in_flight.contains_key(&key) {
+                if moving {
+                    continue;
+                }
+                // A tile waiting on the one-at-a-time thread for a page now
+                // known to be slow moves to the pool.
+                if self.serial_in_flight.contains(&key) && !serial {
+                    if let Some((ticket, _)) = self.tiles_in_flight.remove(&key) {
+                        ticket.cancel();
+                    }
+                    self.serial_in_flight.remove(&key);
+                }
+                let priority = 16 + (order as u32).min(TEXT_PRIORITY - 32);
+                if let Some((ticket, _)) = self.tiles_in_flight.get(&key) {
+                    if was_ahead {
+                        let pool = if self.serial_in_flight.contains(&key) {
+                            self.serial_pool()
+                        } else {
+                            Arc::clone(&self.pool)
+                        };
+                        pool.raise(ticket, priority);
+                    }
                     continue;
                 }
                 let ticket = Ticket::new();
                 self.tiles_in_flight
                     .insert(key, (ticket.clone(), Instant::now()));
-                let receiver =
+                let reply = ticket.clone();
+                let receiver = if serial {
+                    self.serial_in_flight.insert(key);
+                    let timed: Arc<dyn PageDisplay> = Arc::new(Timed {
+                        display: Arc::clone(&display),
+                        cost: Arc::clone(&cost),
+                    });
+                    self.serial_pool().render(timed, scale, tile, priority, ticket)
+                } else {
                     self.pool
-                        .render(Arc::clone(&display), scale, tile, 16 + order as u32, ticket);
+                        .render(Arc::clone(&display), scale, tile, priority, ticket)
+                };
                 tasks.push(self.current(receiver, move |result| {
-                    PdfMessage::TileReady(key, result.ok().and_then(Result::ok).map(to_handle))
+                    PdfMessage::TileReady(
+                        key,
+                        reply,
+                        result.ok().and_then(Result::ok).map(to_handle),
+                    )
                 }));
             }
+        }
+        if !moving {
+            self.draw_ahead(scale, &mut wanted_tiles, &mut tasks);
         }
         self.tiles_in_flight.retain(|key, (ticket, _)| {
             let keep = wanted_tiles.contains(key);
@@ -939,7 +1585,215 @@ impl PdfViewer {
             }
             keep
         });
+        self.ahead_in_flight
+            .retain(|key| self.tiles_in_flight.contains_key(key));
         Task::batch(tasks)
+    }
+
+    /// Whether a tile goes to the one-at-a-time thread: those of cheap
+    /// pages do, those of slow pages do not. On a page not yet measured the
+    /// first two do, so they are timed, and the rest go as the last page
+    /// measured did.
+    fn goes_serial(&self, key: &TileKey, known: Option<bool>) -> bool {
+        match known {
+            Some(slow) => !slow,
+            None => {
+                !self.slow_pages
+                    || self.serial_in_flight.contains(key)
+                    || self
+                        .serial_in_flight
+                        .iter()
+                        .filter(|other| other.page == key.page)
+                        .count()
+                        < 2
+            }
+        }
+    }
+
+    /// Takes in a drawn tile. Only the reply to the request now on its way
+    /// settles that request: an older one for the same tile, from before it
+    /// moved between workers, leaves its replacement waiting. A tile that
+    /// replaces one already kept frees the bytes of the one replaced.
+    fn tile_ready(
+        &mut self,
+        key: TileKey,
+        ticket: &Ticket,
+        result: Option<(Handle, usize)>,
+    ) -> Task<PdfMessage> {
+        let answered = self
+            .tiles_in_flight
+            .get(&key)
+            .is_some_and(|(waiting, _)| waiting.is(ticket));
+        let (was_ahead, was_serial) = if answered {
+            if let Some((_, requested)) = self.tiles_in_flight.remove(&key) {
+                if self.tile_latencies.len() == LATENCY_SAMPLES {
+                    self.tile_latencies.pop_front();
+                }
+                self.tile_latencies.push_back(requested.elapsed());
+            }
+            (
+                self.ahead_in_flight.remove(&key),
+                self.serial_in_flight.remove(&key),
+            )
+        } else {
+            (false, false)
+        };
+        // A late tile no longer asked for, at a zoom no longer shown, is kept
+        // only as a stand-in for a page with nothing drawn: else the trim to
+        // two zooms after a pinch would not hold.
+        let unwanted = !answered
+            && !self.tiles_in_flight.contains_key(&key)
+            && key.scale != scale_key(self.render_scale())
+            && self.tiles.keys().any(|other| other.page == key.page);
+        if let Some((handle, bytes)) = result.filter(|_| !unwanted) {
+            // The page's previous look is no longer needed here.
+            if let Some(previous) = key.generation.checked_sub(1)
+                && let Some((_, old_bytes, _)) = self.tiles.remove(&TileKey {
+                    generation: previous,
+                    ..key
+                })
+            {
+                self.tile_bytes -= old_bytes;
+            }
+            self.use_clock += 1;
+            // A tile drawn ahead and not yet seen, or one no longer asked
+            // for, is the first to go when memory runs short.
+            let used = if was_ahead || !answered { 0 } else { self.use_clock };
+            if let Some((_, replaced, _)) = self.tiles.insert(key, (handle, bytes, used)) {
+                self.tile_bytes -= replaced;
+            }
+            self.tile_bytes += bytes;
+            self.evict_tiles();
+        }
+        self.settle_lift();
+        // A page found slow moves its waiting tiles to the pool.
+        let page_slow = self
+            .tile_costs
+            .get(&key.page)
+            .is_some_and(|cost| cost.slow() == Some(true));
+        if was_serial
+            && page_slow
+            && self.serial_in_flight.iter().any(|other| other.page == key.page)
+        {
+            return self.schedule();
+        }
+        Task::none()
+    }
+
+    /// The tiles of [`Self::ahead_area`] not in `wanted` (the view's own):
+    /// all of them, to keep those already drawn or on their way; those to
+    /// request, nearest to the view first, each with its page and place;
+    /// and the pages ahead not yet parsed.
+    #[allow(clippy::type_complexity)]
+    fn plan_ahead(
+        &self,
+        wanted: &HashSet<TileKey>,
+    ) -> (Vec<TileKey>, Vec<(usize, PixelRect, TileKey)>, Vec<usize>) {
+        let ahead = self.ahead_area();
+        let view = self.view;
+        let distance = |y: f32, height: f32| {
+            if y + height <= view.y {
+                view.y - (y + height)
+            } else {
+                (y - (view.y + view.height)).max(0.0)
+            }
+        };
+        let mut all = Vec::new();
+        let mut chosen = Vec::new();
+        let mut unparsed = Vec::new();
+        for page in self.layout.visible_pages(&ahead) {
+            if !self.displays.contains_key(&page) {
+                unparsed.push(page);
+                continue;
+            }
+            let Some(area) = self.layout.page_area(page) else {
+                continue;
+            };
+            for tile in layout::visible_tiles(&area, &ahead, self.device_scale) {
+                let key = self.tile_key(page, &tile);
+                if wanted.contains(&key) {
+                    continue;
+                }
+                all.push(key);
+                if self.tiles.contains_key(&key) || self.tiles_in_flight.contains_key(&key) {
+                    continue;
+                }
+                let y = area.y + tile.y as f32 / self.device_scale;
+                let height = tile.height as f32 / self.device_scale;
+                chosen.push((distance(y, height), page, tile, key));
+            }
+        }
+        chosen.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let chosen = chosen
+            .into_iter()
+            .map(|(_, page, tile, key)| (page, tile, key))
+            .collect();
+        (all, chosen, unparsed)
+    }
+
+    /// Bytes of tiles that may still be drawn ahead with `share` bytes for
+    /// this window's tiles: up to three quarters of it, counting tiles kept
+    /// and, at their largest, tiles asked for and not yet arrived.
+    fn ahead_room(&self, share: usize) -> usize {
+        let largest = (layout::TILE * layout::TILE * 4) as usize;
+        let expected = self.tile_bytes + self.tiles_in_flight.len() * largest;
+        (share / 4 * 3).saturating_sub(expected)
+    }
+
+    /// Requests the tiles [`Self::plan_ahead`] chooses, after everything
+    /// in view, while the window's tile memory is under three quarters
+    /// full; and keeps the ones already on their way, still ahead.
+    fn draw_ahead(
+        &mut self,
+        scale: f32,
+        wanted: &mut HashSet<TileKey>,
+        tasks: &mut Vec<Task<PdfMessage>>,
+    ) {
+        let mut room = self.ahead_room(super::tile_budget::per_window());
+        if room == 0 {
+            return;
+        }
+        let (all, chosen, unparsed) = self.plan_ahead(wanted);
+        for page in unparsed {
+            tasks.push(self.ensure_display(page));
+        }
+        // Tiles ahead already on their way stay wanted while still ahead.
+        wanted.extend(all);
+        for page in chosen.iter().map(|(page, _, _)| *page).collect::<std::collections::BTreeSet<_>>() {
+            if let Some(display) = self.displays.get(&page).cloned() {
+                tasks.push(self.request_preview(page, &display, AHEAD_PRIORITY - 4));
+            }
+        }
+        let chosen: Vec<_> = chosen
+            .into_iter()
+            .filter_map(|(page, tile, key)| {
+                Some((page, tile, key, self.displays.get(&page).cloned()?))
+            })
+            .take_while(|(_, tile, _, _)| {
+                let bytes = tile.width as usize * tile.height as usize * 4;
+                room = room.saturating_sub(bytes);
+                room > 0
+            })
+            .collect();
+        for (page, tile, key, display) in chosen {
+            let cost = Arc::clone(self.tile_costs.entry(page).or_default());
+            let serial = self.goes_serial(&key, cost.slow());
+            let ticket = Ticket::new();
+            self.tiles_in_flight
+                .insert(key, (ticket.clone(), Instant::now()));
+            self.ahead_in_flight.insert(key);
+            let reply = ticket.clone();
+            let receiver = if serial {
+                self.serial_in_flight.insert(key);
+                let timed: Arc<dyn PageDisplay> = Arc::new(Timed { display, cost });
+                self.serial_pool().render(timed, scale, tile, AHEAD_PRIORITY, ticket)
+            } else {
+                self.pool.render(display, scale, tile, AHEAD_PRIORITY, ticket)
+            };
+            tasks.push(self.current(receiver, move |result| {
+                PdfMessage::TileReady(key, reply, result.ok().and_then(Result::ok).map(to_handle))
+            }));
+        }
     }
 
     fn request_preview(
@@ -960,12 +1814,14 @@ impl PdfViewer {
             width,
             height,
         };
+        let generation = self.generation(page);
         let receiver = self
-            .pool
-            .render(Arc::clone(display), scale, area, priority, Ticket::new());
+            .pool_for(page)
+            .render(Arc::clone(display), scale, area, priority, self.alive.clone());
         self.current(receiver, move |result| {
             PdfMessage::PreviewReady(
                 page,
+                generation,
                 result
                     .ok()
                     .and_then(Result::ok)
@@ -978,10 +1834,52 @@ impl PdfViewer {
         if self.texts.contains_key(&page) || !self.texts_requested.insert(page) {
             return Task::none();
         }
-        let receiver = self.pool.text(Arc::clone(display), 8, Ticket::new());
+        let read_from = SharedDisplay(Arc::clone(display));
+        let receiver = self
+            .pool_for(page)
+            .text(Arc::clone(display), TEXT_PRIORITY, self.alive.clone());
         self.current(receiver, move |result| {
-            PdfMessage::TextReady(page, result.ok().and_then(Result::ok).map(Arc::new))
+            PdfMessage::TextReady(
+                page,
+                read_from,
+                result.ok().and_then(Result::ok).map(Arc::new),
+            )
         })
+    }
+
+    /// Takes in a page's text, if read from the page as it now shows:
+    /// text read from a page since edited is not kept, whatever order the
+    /// replies came in.
+    fn text_ready(
+        &mut self,
+        page: usize,
+        read_from: &SharedDisplay,
+        text: Option<Arc<TextLayout>>,
+    ) -> Task<PdfMessage> {
+        let shown = self
+            .displays
+            .get(&page)
+            .is_some_and(|display| Arc::ptr_eq(display, &read_from.0));
+        if !shown {
+            // Read from the page before an edit: a Copy waiting for it asks
+            // again for the edited page's text.
+            return match self.pending_copy {
+                Some(selection) => self.copy_text(selection),
+                None => Task::none(),
+            };
+        }
+        match text {
+            Some(text) => {
+                self.texts.insert(page, text);
+            }
+            None => {
+                self.texts_requested.remove(&page);
+            }
+        }
+        if let Some(selection) = self.pending_copy {
+            return self.copy_text(selection);
+        }
+        Task::none()
     }
 
     fn ensure_markup(&mut self, page: usize) -> Task<PdfMessage> {
@@ -1024,10 +1922,17 @@ impl PdfViewer {
         Task::batch(tasks)
     }
 
+    /// Gives back tile memory over this window's share, as when another
+    /// window opened, without waiting for a tile to arrive.
+    pub fn fit_tile_memory(&mut self) {
+        self.evict_tiles();
+    }
+
     /// Evicts least recently used tiles over the budget, keeping those the
     /// view uses now.
     fn evict_tiles(&mut self) {
-        if self.tile_bytes <= TILE_BUDGET_BYTES {
+        let budget = super::tile_budget::per_window();
+        if self.tile_bytes <= budget {
             return;
         }
         let mut by_age: Vec<(TileKey, u64, usize)> = self
@@ -1038,11 +1943,17 @@ impl PdfViewer {
         by_age.sort_by_key(|(_, used, _)| *used);
         let scale = scale_key(self.render_scale());
         let visible: HashSet<usize> = self.layout.visible_pages(&self.view).into_iter().collect();
+        // What a page in view shows while its own tiles are missing.
+        let standing_in: HashSet<TileKey> = visible
+            .iter()
+            .filter(|page| !self.page_tiles_ready(**page))
+            .flat_map(|page| self.stand_ins(*page).into_iter().map(|(key, ..)| key))
+            .collect();
         for (key, _, bytes) in by_age {
-            if self.tile_bytes <= TILE_BUDGET_BYTES * 3 / 4 {
+            if self.tile_bytes <= budget * 3 / 4 {
                 break;
             }
-            if key.scale == scale && visible.contains(&key.page) {
+            if (key.scale == scale && visible.contains(&key.page)) || standing_in.contains(&key) {
                 continue;
             }
             self.tiles.remove(&key);
@@ -1128,15 +2039,19 @@ impl PdfViewer {
             self.selection = None;
         }
         if was_click && let Some(target) = self.link_at(x, y) {
-            return match target {
-                LinkTarget::Page { index, point } => self.go_to(index, point),
-                LinkTarget::Uri(uri) => {
-                    self.requests.push(Request::OpenUri(uri));
-                    Task::none()
-                }
-            };
+            return self.follow_link(target);
         }
         Task::none()
+    }
+
+    fn follow_link(&mut self, target: LinkTarget) -> Task<PdfMessage> {
+        match target {
+            LinkTarget::Page { index, point } => self.jump(index, point),
+            LinkTarget::Uri(uri) => {
+                self.requests.push(Request::OpenUri(uri));
+                Task::none()
+            }
+        }
     }
 
     pub fn link_at(&self, x: f32, y: f32) -> Option<LinkTarget> {
@@ -1156,9 +2071,33 @@ impl PdfViewer {
         })
     }
 
+    /// The word under a document-space point, for Look Up: its text, the
+    /// start of its baseline in document space, and its height there.
+    pub fn word_at(&self, x: f32, y: f32) -> Option<(String, (f32, f32), f32)> {
+        let (page, point) = self.layout.hit(x, y)?;
+        let (word, quad) = self.texts.get(&page)?.word_at(point)?;
+        let bounds = quad.bounds();
+        let height = bounds.y1 - bounds.y0;
+        // A character's box runs from ascender to descender; the baseline
+        // sits about a fifth of the way up.
+        let baseline = Point::new(bounds.x0, bounds.y1 - height * 0.2);
+        let origin = self.layout.to_document(page, baseline)?;
+        let top = self
+            .layout
+            .to_document(page, Point::new(bounds.x0, bounds.y0))?;
+        let bottom = self
+            .layout
+            .to_document(page, Point::new(bounds.x0, bounds.y1))?;
+        Some((word, origin, bottom.1 - top.1))
+    }
+
     /// The selected range on `page`, if the selection covers it.
     pub fn page_selection(&self, page: usize) -> Option<Selection> {
-        let selection = self.selection?;
+        self.page_selection_in(self.selection?, page)
+    }
+
+    /// The part of `selection` on `page`, from its text.
+    fn page_selection_in(&self, selection: TextSelection, page: usize) -> Option<Selection> {
         let text = self.texts.get(&page)?;
         let (start, end) = if (selection.anchor.0, selection.anchor.1.y)
             <= (selection.focus.0, selection.focus.1.y)
@@ -1207,13 +2146,20 @@ impl PdfViewer {
         let Some(selection) = self.selection else {
             return Task::none();
         };
+        self.copy_text(selection)
+    }
+
+    /// Copies the text of `selection`, as selected when Copy was asked
+    /// for, once every page of it has its text, asking again for any read
+    /// no longer on its way.
+    fn copy_text(&mut self, selection: TextSelection) -> Task<PdfMessage> {
         let first = selection.anchor.0.min(selection.focus.0);
         let last = selection.anchor.0.max(selection.focus.0);
         let missing: Vec<usize> = (first..=last)
             .filter(|page| !self.texts.contains_key(page))
             .collect();
         if !missing.is_empty() {
-            self.pending_copy = true;
+            self.pending_copy = Some(selection);
             let mut tasks = Vec::new();
             for page in missing {
                 match self.displays.get(&page).cloned() {
@@ -1224,8 +2170,8 @@ impl PdfViewer {
             }
             return Task::batch(tasks);
         }
-        self.pending_copy = false;
-        match self.selected_text() {
+        self.pending_copy = None;
+        match self.selected_text_in(selection) {
             Some(text) => iced::clipboard::write(text),
             None => Task::none(),
         }
@@ -1233,11 +2179,16 @@ impl PdfViewer {
 
     /// The selected text, from the pages whose text is loaded.
     pub fn selected_text(&self) -> Option<String> {
-        let selection = self.selection?;
+        self.selected_text_in(self.selection?)
+    }
+
+    fn selected_text_in(&self, selection: TextSelection) -> Option<String> {
         let first = selection.anchor.0.min(selection.focus.0);
         let last = selection.anchor.0.max(selection.focus.0);
         let text: Vec<String> = (first..=last)
-            .filter_map(|page| Some(self.texts.get(&page)?.text(self.page_selection(page)?)))
+            .filter_map(|page| {
+                Some(self.texts.get(&page)?.text(self.page_selection_in(selection, page)?))
+            })
             .collect();
         (!text.is_empty()).then(|| text.join("\n"))
     }
@@ -1302,7 +2253,7 @@ impl PdfViewer {
         let (page, quad) = self.search.matches[index];
         if self.mode != ViewMode::Continuous && self.current != page {
             self.current = page;
-            self.relayout();
+            self.relayout(self.current);
         }
         let bounds = quad.bounds();
         let Some((x, y)) = self
@@ -1311,6 +2262,9 @@ impl PdfViewer {
         else {
             return;
         };
+        if self.mode == ViewMode::Continuous && self.selected_pages.is_empty() {
+            self.page_cause = PageChangeCause::Navigated(page);
+        }
         let visible = self.view.contains(x, y) && self.view.contains(x, y + 20.0);
         if !visible {
             self.scroll_to(x - self.view.width / 3.0, y - self.view.height / 3.0);
@@ -1338,4 +2292,938 @@ fn to_handle(bitmap: Bitmap) -> (Handle, usize) {
         Handle::from_rgba(bitmap.width, bitmap.height, bitmap.pixels),
         bytes,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::futures::executor::block_on;
+    use prev_pdf::mupdf_engine::MupdfEngine;
+    use prev_pdf::worker::{Opened, flatten};
+
+    pub(super) fn navigation_pdf() -> (tempfile::TempDir, PdfViewer) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("navigation.pdf");
+        let pixel = Bitmap {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        };
+        let mut pdf = prev_pdf::PictureDocument::new();
+        for _ in 0..3 {
+            pdf.add(
+                &pixel,
+                Size::new(600.0, 800.0),
+                Rect::new(0.0, 0.0, 1.0, 1.0),
+            )
+            .unwrap();
+        }
+        std::fs::write(&path, pdf.finish().unwrap()).unwrap();
+        let (handle, opened) = DocumentHandle::open(Arc::new(MupdfEngine), path);
+        let Opened::Ready(info) = flatten(block_on(opened)).unwrap() else {
+            panic!("expected an unlocked PDF")
+        };
+        (dir, PdfViewer::new(handle, info, RenderPool::new(1)))
+    }
+
+    /// After a long pinch the cache holds a few tiles at each of many
+    /// zooms. Only the zooms covering most of the page may stand in, so a
+    /// frame never draws them all, and the zoom the reader rested at, which
+    /// covers the whole page, is always among them.
+    #[test]
+    fn only_the_fullest_few_zooms_stand_in_while_a_page_renders() {
+        let (_dir, mut viewer) = navigation_pdf();
+        let now = scale_key(viewer.render_scale());
+        let put = |viewer: &mut PdfViewer, scale: u32, x: i32, y: i32| {
+            let key = TileKey {
+                page: 0,
+                generation: viewer.generation(0),
+                scale,
+                x,
+                y,
+            };
+            let handle = Handle::from_rgba(512, 512, vec![0; 512 * 512 * 4]);
+            viewer.tiles.insert(key, (handle, 512 * 512 * 4, 0));
+        };
+        // The zoom rested at before the pinch: the whole page, twelve tiles.
+        let rested = now * 2;
+        for x in 0..3 {
+            for y in 0..4 {
+                put(&mut viewer, rested, x * 512, y * 512);
+            }
+        }
+        // Forty zooms passed through, two tiles finished at each.
+        let passed: Vec<u32> = (1..=40).map(|step| now + step * 7).collect();
+        for &scale in &passed {
+            put(&mut viewer, scale, 0, 0);
+            put(&mut viewer, scale, 512, 0);
+        }
+        // Other pages' tiles and the current zoom's own never stand in.
+        put(&mut viewer, now, 0, 0);
+        let other = TileKey {
+            page: 1,
+            generation: viewer.generation(1),
+            scale: rested,
+            x: 0,
+            y: 0,
+        };
+        let handle = Handle::from_rgba(1, 1, vec![0; 4]);
+        viewer.tiles.insert(other, (handle, 4, 0));
+
+        let shown = viewer.stand_in_tiles(0);
+        let zooms: HashSet<u32> = shown.iter().map(|(_, scale, _)| scale_key(*scale)).collect();
+        assert_eq!(zooms.len(), STAND_IN_ZOOMS, "{zooms:?}");
+        assert!(!zooms.contains(&now));
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|(_, scale, _)| scale_key(*scale) == rested)
+                .count(),
+            12,
+            "the zoom covering the whole page must stand in"
+        );
+        // Tiles at a lower zoom cover more of the page each, so of the
+        // passed zooms the two lowest are kept; all forty were drawn before.
+        assert!(zooms.contains(&passed[0]) && zooms.contains(&passed[1]), "{zooms:?}");
+        assert_eq!(shown.len(), 12 + 2 + 2);
+        // The nearest zoom still comes last, to lie on top.
+        assert_eq!(scale_key(shown.last().unwrap().1), passed[0]);
+
+        // With no more zooms than the limit, nothing is left out.
+        let (_dir, mut few) = navigation_pdf();
+        for scale in [rested, passed[0], passed[1]] {
+            put(&mut few, scale, 0, 0);
+        }
+        assert_eq!(few.stand_in_tiles(0).len(), 3);
+    }
+
+    /// A pinch starts no renders for the zooms it passes through; once it
+    /// has been still, only its own zoom's tiles and those of the zoom
+    /// rested at before are kept, and its own are drawn.
+    #[test]
+    fn a_pinch_draws_only_where_it_comes_to_rest() {
+        let (_dir, mut viewer) = navigation_pdf();
+        let _ = viewer.update(PdfMessage::DisplayReady(
+            0,
+            Some(SharedDisplay(flatten(block_on(viewer.handle.display(0))).unwrap())),
+        ));
+        let rested = scale_key(viewer.render_scale());
+        let handle = || Handle::from_rgba(1, 1, vec![0; 4]);
+        let put = |viewer: &mut PdfViewer, scale: u32| {
+            let key = TileKey {
+                page: 0,
+                generation: 0,
+                scale,
+                x: 0,
+                y: 0,
+            };
+            viewer.tile_bytes += 4;
+            viewer.tiles.insert(key, (handle(), 4, 0));
+        };
+        put(&mut viewer, rested);
+        let anchor = (10.0, 10.0);
+        for _ in 0..5 {
+            let _ = viewer.update(PdfMessage::Zoom(Zoom::By { factor: 1.05, anchor }));
+            // A tile finished for a zoom passed through, as one under way
+            // when the pinch moved on would.
+            let passing = scale_key(viewer.render_scale());
+            put(&mut viewer, passing);
+            assert!(viewer.tiles_in_flight.is_empty(), "no render while moving");
+        }
+        assert_eq!(viewer.tiles.len(), 6);
+        // Not yet still: nothing changes.
+        let _ = viewer.update(PdfMessage::ZoomStill);
+        assert!(viewer.tiles_in_flight.is_empty());
+        std::thread::sleep(ZOOM_STILL);
+        let _ = viewer.update(PdfMessage::ZoomStill);
+        let now = scale_key(viewer.render_scale());
+        let kept: HashSet<u32> = viewer.tiles.keys().map(|key| key.scale).collect();
+        assert_eq!(kept, HashSet::from([rested, now]));
+        assert_eq!(viewer.tile_bytes, 8);
+        assert!(!viewer.tiles_in_flight.is_empty(), "the resting zoom is drawn");
+        assert!(viewer.tiles_in_flight.keys().all(|key| key.scale == now));
+    }
+
+    /// Pages whose tiles draw in well under a few milliseconds are told
+    /// from those, like scans, that take tens; a slow first tile alone,
+    /// which may only be loading fonts, is not enough unless very slow.
+    #[test]
+    fn slow_tiles_are_told_from_cheap_ones() {
+        struct Fake(Duration);
+        impl PageDisplay for Fake {
+            fn size(&self) -> Size {
+                Size::new(100.0, 100.0)
+            }
+            fn render(&self, _: f32, area: PixelRect) -> prev_pdf::engine::Result<Bitmap> {
+                std::thread::sleep(self.0);
+                Ok(Bitmap {
+                    width: area.width,
+                    height: area.height,
+                    pixels: Vec::new(),
+                })
+            }
+            fn text(&self) -> prev_pdf::engine::Result<TextLayout> {
+                unimplemented!()
+            }
+            fn search(&self, _: &str) -> prev_pdf::engine::Result<Vec<Quad>> {
+                unimplemented!()
+            }
+        }
+        let area = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let timed = |cost: &Arc<TileCost>, took| Timed {
+            display: Arc::new(Fake(took)),
+            cost: Arc::clone(cost),
+        };
+        let cheap = Arc::new(TileCost::default());
+        assert_eq!(cheap.slow(), None);
+        timed(&cheap, Duration::from_millis(8)).render(1.0, area).unwrap();
+        assert_eq!(cheap.slow(), None, "a first tile loading fonts");
+        timed(&cheap, Duration::ZERO).render(1.0, area).unwrap();
+        assert_eq!(cheap.slow(), Some(false));
+        let scan = Arc::new(TileCost::default());
+        timed(&scan, Duration::ZERO).render(1.0, area).unwrap();
+        timed(&scan, Duration::from_millis(12)).render(1.0, area).unwrap();
+        assert_eq!(scan.slow(), Some(true));
+        let big = Arc::new(TileCost::default());
+        timed(&big, Duration::from_millis(30)).render(1.0, area).unwrap();
+        assert_eq!(big.slow(), Some(true));
+    }
+
+    fn parsed(viewer: &mut PdfViewer) {
+        for page in 0..viewer.page_count() {
+            let display = flatten(block_on(viewer.handle.display(page))).unwrap();
+            viewer.displays.insert(page, display);
+        }
+    }
+
+    /// Where a tile starts and ends down the document.
+    fn span(viewer: &PdfViewer, key: &TileKey) -> (f32, f32) {
+        let area = viewer.layout.page_area(key.page).unwrap();
+        let top = area.y + key.y as f32 / viewer.device_scale;
+        (top, top + 512.0 / viewer.device_scale)
+    }
+
+    /// Tiles drawn ahead lie outside the view, in the scroll's direction,
+    /// nearest first; a page not yet parsed is asked for.
+    #[test]
+    fn tiles_ahead_are_out_of_view_nearest_first() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let view = viewer.view;
+        let (all, _, _) = viewer.plan_ahead(&HashSet::new());
+        let visible: HashSet<TileKey> = all
+            .iter()
+            .copied()
+            .filter(|key| span(&viewer, key).0 < view.y + view.height)
+            .collect();
+        let (_, chosen, unparsed) = viewer.plan_ahead(&visible);
+        assert!(unparsed.is_empty());
+        assert!(!chosen.is_empty());
+        let mut last = 0.0;
+        for (_, _, key) in &chosen {
+            let (top, _) = span(&viewer, key);
+            assert!(top >= view.y + view.height, "below the view, at rest");
+            assert!(top >= last, "nearest first");
+            last = top;
+        }
+        let ahead = viewer.ahead_area();
+        assert!(ahead.y + ahead.height <= view.y + view.height * (1.0 + AHEAD_LEAST) + 0.5);
+        viewer.displays.remove(&1);
+        let (_, _, unparsed) = viewer.plan_ahead(&visible);
+        assert_eq!(unparsed, vec![1], "the page ahead not yet parsed is asked for");
+    }
+
+    /// The look-ahead follows the scroll: further ahead the faster it
+    /// goes, and turned round at once when the scroll turns, the tiles
+    /// still on their way below given up.
+    #[test]
+    fn tiles_ahead_turn_with_the_scroll() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let at = |viewer: &mut PdfViewer, y: f32| {
+            let view = Area { y, ..viewer.view };
+            let _ = viewer.update(PdfMessage::ViewChanged(view));
+        };
+        at(&mut viewer, 0.0);
+        let resting = viewer.ahead_area();
+        at(&mut viewer, 300.0);
+        at(&mut viewer, 600.0);
+        assert!(viewer.scroll_speed > 0.0);
+        let down = viewer.ahead_area();
+        assert!(down.height > resting.height, "further ahead when moving fast");
+        assert!(!viewer.ahead_in_flight.is_empty());
+        // Tiles drawn ahead that the view has reached count as in view.
+        let view = viewer.view;
+        assert!(viewer
+            .ahead_in_flight
+            .iter()
+            .all(|key| span(&viewer, key).1 > view.y + view.height));
+        // The reader turns back up.
+        at(&mut viewer, 450.0);
+        assert!(viewer.scroll_speed < 0.0);
+        let view = viewer.view;
+        let behind = view.y + view.height * (1.0 + BEHIND);
+        assert!(viewer.tiles_in_flight.keys().all(|key| span(&viewer, key).0 < behind));
+        assert!(
+            viewer.tiles_in_flight.keys().any(|key| span(&viewer, key).0 < view.y),
+            "now drawn above"
+        );
+    }
+
+    /// A page whose renders are logged, and the first of which can be held
+    /// until let go, to see the order the worker really draws in.
+    struct Logged {
+        page: usize,
+        log: Arc<std::sync::Mutex<Vec<(usize, i32, i32)>>>,
+        gate: Option<(
+            std::sync::mpsc::Sender<()>,
+            std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        )>,
+    }
+
+    impl PageDisplay for Logged {
+        fn size(&self) -> Size {
+            Size::new(600.0, 800.0)
+        }
+
+        fn render(&self, _: f32, area: PixelRect) -> prev_pdf::engine::Result<Bitmap> {
+            if let Some((started, release)) = &self.gate {
+                started.send(()).unwrap();
+                release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            self.log.lock().unwrap().push((self.page, area.x, area.y));
+            Ok(Bitmap {
+                width: area.width,
+                height: area.height,
+                pixels: vec![255; (area.width * area.height * 4) as usize],
+            })
+        }
+
+        fn text(&self) -> prev_pdf::engine::Result<TextLayout> {
+            Ok(TextLayout::default())
+        }
+
+        fn search(&self, _: &str) -> prev_pdf::engine::Result<Vec<Quad>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A tile drawn ahead that the view reaches before it is drawn keeps
+    /// its one request, and the worker really draws it before work for the
+    /// view queued after it; tiles still ahead wait for the view's text.
+    /// (After the review's own test of the real queue.)
+    #[test]
+    fn a_tile_drawn_ahead_moves_up_when_the_view_reaches_it() {
+        use iced::futures::StreamExt;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (started, held) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let pixel = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let (_dir, mut viewer) = navigation_pdf();
+        let worker = viewer.serial_pool();
+        // The worker is kept busy while the queue is filled.
+        let blocker = Logged {
+            page: 100,
+            log: Arc::clone(&log),
+            gate: Some((started, std::sync::Mutex::new(gate))),
+        };
+        let blocked = worker.render(Arc::new(blocker), 1.0, pixel, 0, Ticket::new());
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        for page in 0..viewer.page_count() {
+            let display: Arc<dyn PageDisplay> = Arc::new(Logged {
+                page,
+                log: Arc::clone(&log),
+                gate: None,
+            });
+            viewer.displays.insert(page, display);
+            viewer.previews_requested.insert(page);
+            viewer.texts_requested.insert(page);
+        }
+        let first = viewer.schedule();
+        let view = viewer.view;
+        let key = *viewer
+            .ahead_in_flight
+            .iter()
+            .min_by(|a, b| span(&viewer, a).0.total_cmp(&span(&viewer, b).0))
+            .expect("tiles ahead");
+        let ticket = viewer.tiles_in_flight[&key].0.clone();
+        let marker = |page, priority| {
+            let display = Logged {
+                page,
+                log: Arc::clone(&log),
+                gate: None,
+            };
+            worker.render(Arc::new(display), 1.0, pixel, priority, Ticket::new())
+        };
+        // Work for the view, queued after the tile.
+        let in_view = marker(99, 32);
+        let text = marker(98, TEXT_PRIORITY);
+        let reached = Area {
+            y: span(&viewer, &key).1 - view.height + 1.0,
+            ..view
+        };
+        let after = viewer.update(PdfMessage::ViewChanged(reached));
+        assert!(!viewer.ahead_in_flight.contains(&key));
+        let (still, _) = &viewer.tiles_in_flight[&key];
+        assert!(still.is(&ticket), "the same request, not a second one");
+        assert!(!still.is_cancelled());
+        let still_ahead: Vec<TileKey> = viewer.ahead_in_flight.iter().copied().collect();
+        release.send(()).unwrap();
+        for task in [first, after] {
+            if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+                while block_on(stream.next()).is_some() {}
+            }
+        }
+        for receiver in [blocked, in_view, text] {
+            block_on(receiver).unwrap().unwrap();
+        }
+        let log = log.lock().unwrap();
+        let at = |entry: (usize, i32, i32)| log.iter().position(|logged| *logged == entry);
+        let tile = at((key.page, key.x, key.y)).expect("the tile drawn");
+        let in_view = log.iter().position(|logged| logged.0 == 99).unwrap();
+        let text = log.iter().position(|logged| logged.0 == 98).unwrap();
+        assert!(tile < in_view, "moved up: {tile} before {in_view}");
+        for ahead in still_ahead {
+            if let Some(position) = at((ahead.page, ahead.x, ahead.y)) {
+                assert!(position > text, "ahead waits for the view's text");
+            }
+        }
+    }
+
+    /// Review point (a): a tile moved between workers is settled only by
+    /// the reply to its new request, and a tile drawn twice is counted once.
+    #[test]
+    fn a_tile_asked_for_twice_is_settled_and_counted_once() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let _ = viewer.update(PdfMessage::ViewChanged(viewer.view));
+        let key = *viewer.tiles_in_flight.keys().next().expect("tiles asked for");
+        let first = viewer.tiles_in_flight[&key].0.clone();
+        // The tile moves to another worker under the same key.
+        let second = Ticket::new();
+        viewer
+            .tiles_in_flight
+            .insert(key, (second.clone(), Instant::now()));
+        let bytes = viewer.tile_bytes;
+        let drawn = || Some((Handle::from_rgba(1, 1, vec![0; 4]), 100));
+        // The first request's cancellation leaves the second waiting...
+        let _ = viewer.update(PdfMessage::TileReady(key, first.clone(), None));
+        assert!(viewer.tiles_in_flight[&key].0.is(&second));
+        // ...and so does its success, had it already started.
+        let _ = viewer.update(PdfMessage::TileReady(key, first, drawn()));
+        assert!(viewer.tiles_in_flight[&key].0.is(&second));
+        assert_eq!(viewer.tile_bytes, bytes + 100);
+        let _ = viewer.update(PdfMessage::TileReady(key, second, drawn()));
+        assert!(!viewer.tiles_in_flight.contains_key(&key));
+        assert_eq!(viewer.tile_bytes, bytes + 100, "one tile kept, counted once");
+        let counted: usize = viewer.tiles.values().map(|(_, bytes, _)| bytes).sum();
+        assert_eq!(viewer.tile_bytes, counted);
+    }
+
+    /// Review point (b): closing a viewer cancels what it still has queued.
+    #[test]
+    fn a_closed_viewer_cancels_its_queued_work() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let _ = viewer.update(PdfMessage::ViewChanged(viewer.view));
+        let mut tickets: Vec<Ticket> = viewer
+            .tiles_in_flight
+            .values()
+            .map(|(ticket, _)| ticket.clone())
+            .collect();
+        assert!(!tickets.is_empty());
+        tickets.push(viewer.alive.clone());
+        assert!(tickets.iter().all(|ticket| !ticket.is_cancelled()));
+        drop(viewer);
+        assert!(tickets.iter().all(Ticket::is_cancelled));
+    }
+
+    /// Review point (c): after slow pages, a page not yet measured still has
+    /// two tiles timed on the one-at-a-time thread, so a cheap page is found
+    /// out; and a page's timing moves with it when pages are reordered.
+    #[test]
+    fn an_unmeasured_page_is_still_timed_after_slow_ones() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        viewer.slow_pages = true;
+        let _ = viewer.update(PdfMessage::ViewChanged(viewer.view));
+        let pages: HashSet<usize> = viewer.tiles_in_flight.keys().map(|key| key.page).collect();
+        for page in pages {
+            let timed = viewer
+                .serial_in_flight
+                .iter()
+                .filter(|key| key.page == page)
+                .count();
+            let all = viewer.tiles_in_flight.keys().filter(|key| key.page == page).count();
+            assert_eq!(timed, all.min(2), "page {page}");
+        }
+        let cost = Arc::new(TileCost::default());
+        viewer.tile_costs.clear();
+        viewer.tile_costs.insert(0, Arc::clone(&cost));
+        // Page 0 becomes page 1.
+        viewer.remap(&[Some(1), Some(0), Some(2)], &HashSet::new());
+        assert!(Arc::ptr_eq(&viewer.tile_costs[&1], &cost));
+        assert!(!viewer.tile_costs.contains_key(&0));
+        assert!(viewer.serial_in_flight.is_empty() && viewer.ahead_in_flight.is_empty());
+    }
+
+    /// Opening another viewer is noticed, and a viewer over its share
+    /// gives tiles back when told, keeping those in view.
+    #[test]
+    fn an_idle_viewer_gives_back_memory_over_its_share() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let _ = viewer.update(PdfMessage::ViewChanged(viewer.view));
+        let before = super::super::tile_budget::changes();
+        let (_other_dir, other) = navigation_pdf();
+        assert_ne!(super::super::tile_budget::changes(), before);
+        drop(other);
+        let scale = scale_key(viewer.render_scale());
+        let key = |page, y| TileKey {
+            page,
+            generation: 0,
+            scale,
+            x: 0,
+            y,
+        };
+        // Over any share, however many other tests' viewers are open.
+        let over = super::super::tile_budget::per_window() * 8;
+        for (tile, bytes) in [(key(0, 0), 4), (key(2, 0), over), (key(2, 512), 4)] {
+            viewer
+                .tiles
+                .insert(tile, (Handle::from_rgba(1, 1, vec![0; 4]), bytes, 1));
+            viewer.tile_bytes += bytes;
+        }
+        viewer.fit_tile_memory();
+        assert!(viewer.tile_bytes < over);
+        assert!(viewer.tiles.contains_key(&key(0, 0)), "in view, kept");
+        assert!(!viewer.tiles.contains_key(&key(2, 0)));
+    }
+
+    /// Text read from a page before it was edited is not kept: the page
+    /// is read again, so selecting and copying give what it now says.
+    #[test]
+    fn text_read_before_an_edit_is_read_again() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let _ = viewer.update(PdfMessage::ViewChanged(viewer.view));
+        assert!(viewer.texts_requested.contains(&0));
+        let before = SharedDisplay(viewer.displays[&0].clone());
+        let note = prev_pdf::annotation::Annotation::new(
+            prev_pdf::annotation::new_id(),
+            prev_pdf::annotation::Kind::FreeText,
+            Rect::new(40.0, 40.0, 450.0, 100.0),
+        );
+        let edit = prev_pdf::worker::Edit::Add(note, None);
+        let edited = flatten(block_on(viewer.handle.edit(0, edit))).unwrap();
+        let _ = viewer.edited(editing::Sent::plain(&viewer), Ok(edited));
+        assert!(viewer.texts_requested.contains(&0), "asked for again");
+        // The reply to the read from before the edit comes in late.
+        let old = Arc::new(TextLayout::default());
+        let _ = viewer.update(PdfMessage::TextReady(0, before, Some(old)));
+        assert!(!viewer.texts.contains_key(&0), "the old text is not kept");
+        let new = Arc::new(TextLayout::default());
+        let now = SharedDisplay(viewer.displays[&0].clone());
+        let _ = viewer.update(PdfMessage::TextReady(0, now, Some(new.clone())));
+        assert!(Arc::ptr_eq(&viewer.texts[&0], &new));
+    }
+
+    /// Re-check point 5: a tile from an older zoom arriving late is not
+    /// kept beside a page's other tiles, so a pinch keeps two zooms at most;
+    /// for a page with nothing drawn it still stands in.
+    #[test]
+    fn a_late_tile_from_an_old_zoom_is_kept_only_as_a_stand_in() {
+        let (_dir, mut viewer) = navigation_pdf();
+        let current = scale_key(viewer.render_scale());
+        let key = |page, scale| TileKey {
+            page,
+            generation: 0,
+            scale,
+            x: 0,
+            y: 0,
+        };
+        let pixels = || Some((Handle::from_rgba(1, 1, vec![0; 4]), 4));
+        viewer
+            .tiles
+            .insert(key(0, current), (Handle::from_rgba(1, 1, vec![0; 4]), 4, 1));
+        viewer.tile_bytes = 4;
+        let old = current / 2;
+        let _ = viewer.update(PdfMessage::TileReady(key(0, old), Ticket::new(), pixels()));
+        assert!(!viewer.tiles.contains_key(&key(0, old)));
+        assert_eq!(viewer.tile_bytes, 4);
+        let _ = viewer.update(PdfMessage::TileReady(key(1, old), Ticket::new(), pixels()));
+        assert!(viewer.tiles.contains_key(&key(1, old)), "a stand-in for an empty page");
+    }
+
+    /// Review finding 10: once the view has rested, the band drawn ahead
+    /// falls back to one screen, whatever speed the last flick had.
+    #[test]
+    fn the_band_ahead_shrinks_at_rest() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let view = viewer.view;
+        let _ = viewer.update(PdfMessage::ViewChanged(Area { y: 200.0, ..view }));
+        let _ = viewer.update(PdfMessage::ViewChanged(Area { y: 350.0, ..view }));
+        let fast = viewer.ahead_area();
+        viewer.scrolled_at = Some(Instant::now() - Duration::from_secs(5));
+        let rested = viewer.ahead_area();
+        assert!(rested.height < fast.height);
+        assert!(rested.height <= view.height * (1.0 + AHEAD_LEAST + BEHIND) + 1.0);
+        assert!(rested.y >= viewer.view.y - view.height * BEHIND - 1.0, "still downwards");
+    }
+
+    /// Review finding 8: tiles asked for and not yet arrived count toward
+    /// the three quarters that may be drawn ahead, so arrivals cannot carry
+    /// the window past it.
+    #[test]
+    fn tiles_on_their_way_count_toward_the_limit_ahead() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let tile = (layout::TILE * layout::TILE * 4) as usize;
+        let share = 40 * tile;
+        assert_eq!(viewer.ahead_room(share), 30 * tile);
+        let _ = viewer.update(PdfMessage::ViewChanged(viewer.view));
+        let flight = viewer.tiles_in_flight.len();
+        assert!(flight > 0);
+        assert_eq!(viewer.ahead_room(share), (30 - flight) * tile);
+        viewer.tile_bytes = 30 * tile - flight * tile;
+        assert_eq!(viewer.ahead_room(share), 0, "full once all arrive");
+        // With the window's real share: kept tiles that leave no room for
+        // those on their way stop drawing ahead.
+        let real = super::super::tile_budget::per_window() * 8;
+        viewer.tile_bytes = real / 4 * 3 - flight * tile;
+        let _ = viewer.update(PdfMessage::ScrollBy { dx: 0.0, dy: 1.0 });
+        assert!(viewer.ahead_in_flight.is_empty());
+        viewer.tile_bytes = 0;
+    }
+
+    /// Review finding 9: giving back memory never takes the only picture a
+    /// page in view has while its own tiles are missing; a tile of a page
+    /// out of view still goes.
+    #[test]
+    fn giving_back_memory_keeps_what_stands_in_for_a_page_in_view() {
+        let (_dir, mut viewer) = navigation_pdf();
+        let over = super::super::tile_budget::per_window() * 8;
+        let old = scale_key(viewer.render_scale()) / 2;
+        let key = |page| TileKey {
+            page,
+            generation: 0,
+            scale: old,
+            x: 0,
+            y: 0,
+        };
+        for page in [0, 2] {
+            viewer
+                .tiles
+                .insert(key(page), (Handle::from_rgba(1, 1, vec![0; 4]), over, 1));
+            viewer.tile_bytes += over;
+        }
+        assert!(viewer.layout.visible_pages(&viewer.view).contains(&0));
+        assert!(!viewer.layout.visible_pages(&viewer.view).contains(&2));
+        assert_eq!(viewer.stand_in_tiles(0).len(), 1);
+        viewer.fit_tile_memory();
+        assert_eq!(viewer.stand_in_tiles(0).len(), 1, "still shown");
+        assert!(!viewer.tiles.contains_key(&key(2)), "out of view, given back");
+    }
+
+    /// Runs a task's messages through the viewer, and the tasks they start,
+    /// returning what Copy wrote to the clipboard.
+    fn drain(viewer: &mut PdfViewer, task: Task<PdfMessage>, copied: &mut Option<String>) {
+        use iced::futures::StreamExt;
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+            return;
+        };
+        while let Some(action) = block_on(stream.next()) {
+            match action {
+                iced_runtime::Action::Output(message) => {
+                    let next = viewer.update(message);
+                    drain(viewer, next, copied);
+                }
+                iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Write {
+                    contents,
+                    ..
+                }) => *copied = Some(contents),
+                _ => {}
+            }
+        }
+    }
+
+    /// Review finding 7: a text Copy waiting for a page's text copies what
+    /// was selected when it was asked for, not what is selected later.
+    #[test]
+    fn a_waiting_copy_copies_what_was_selected_then() {
+        use prev_pdf::annotation::{Annotation, Kind, new_id};
+        use prev_pdf::worker::Edit;
+        let (_dir, mut viewer) = navigation_pdf();
+        for (page, grade) in [(0, "PAGE ONE"), (1, "PAGE TWO")] {
+            let mut note = Annotation::new(new_id(), Kind::FreeText, Rect::new(40.0, 40.0, 450.0, 100.0));
+            note.contents = grade.into();
+            let changed = flatten(block_on(viewer.handle.edit(page, Edit::Add(note, None))))
+                .unwrap()
+                .snapshot
+                .unwrap();
+            if page == 1 {
+                viewer.texts.insert(page, Arc::new(changed.display.text().unwrap()));
+            }
+            viewer.displays.insert(page, changed.display);
+        }
+        let select = |viewer: &mut PdfViewer, page| {
+            let (x, y) = viewer.layout.to_document(page, Point::new(37.0, 37.0)).unwrap();
+            let _ = viewer.text_press(x, y, 1);
+            let (x, y) = viewer.layout.to_document(page, Point::new(445.0, 95.0)).unwrap();
+            viewer.drag(x, y);
+        };
+        select(&mut viewer, 0);
+        let asked = viewer.copy_selection();
+        assert!(viewer.pending_copy.is_some());
+        select(&mut viewer, 1);
+        let mut copied = None;
+        drain(&mut viewer, asked, &mut copied);
+        assert_eq!(copied.as_deref(), Some("PAGE ONE"));
+    }
+
+    /// Review finding 7: a Copy waiting for the text of a page out of view
+    /// that is edited meanwhile reads the edited page and finishes.
+    #[test]
+    fn a_waiting_copy_finishes_after_its_page_is_edited() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        viewer.select_all();
+        for page in [0, 1] {
+            viewer.texts.insert(page, Arc::new(TextLayout::default()));
+        }
+        assert!(!viewer.layout.visible_pages(&viewer.view).contains(&2));
+        let waiting = viewer.copy_selection();
+        assert!(viewer.pending_copy.is_some() && viewer.texts_requested.contains(&2));
+        let edited = prev_pdf::worker::Edited {
+            page: 2,
+            snapshot: Ok(prev_pdf::worker::EditedPage {
+                display: viewer.displays[&2].clone(),
+                markup: PageMarkup::default(),
+            }),
+            removed: None,
+        };
+        let task = viewer.update(PdfMessage::Edited(editing::Sent::plain(&viewer), Ok(edited)));
+        let mut copied = None;
+        drain(&mut viewer, task, &mut copied);
+        drain(&mut viewer, waiting, &mut copied);
+        assert!(viewer.pending_copy.is_none(), "finished");
+        assert!(viewer.texts.contains_key(&2));
+    }
+
+    /// Runs only the text replies among a task's messages.
+    fn drain_text(viewer: &mut PdfViewer, task: Task<PdfMessage>) {
+        use iced::futures::StreamExt;
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+            return;
+        };
+        while let Some(action) = block_on(stream.next()) {
+            if let iced_runtime::Action::Output(message @ PdfMessage::Fresh(_, _)) = action
+                && matches!(&message, PdfMessage::Fresh(_, inner) if matches!(inner.as_ref(), PdfMessage::TextReady(..)))
+            {
+                let _ = viewer.update(message);
+            }
+        }
+    }
+
+    /// Review finding 6: two edits' replies arriving in reverse order leave
+    /// the page, and its selectable text, as the later edit made it.
+    #[test]
+    fn edit_replies_in_reverse_leave_the_later_edit_shown() {
+        use prev_pdf::annotation::{Annotation, Kind, new_id};
+        use prev_pdf::worker::Edit;
+        let (_dir, mut viewer) = navigation_pdf();
+        let mut note = Annotation::new(new_id(), Kind::FreeText, Rect::new(40.0, 40.0, 450.0, 120.0));
+        note.contents = "FIRST GRADE".into();
+        let first = flatten(block_on(viewer.handle.edit(0, Edit::Add(note.clone(), None)))).unwrap();
+        note.contents = "FINAL GRADE".into();
+        let last = flatten(block_on(viewer.handle.edit(0, Edit::Update(note, None)))).unwrap();
+        for (order, reply) in [(2, last), (1, first)] {
+            let task = viewer.update(PdfMessage::Edited(editing::Sent::numbered(&viewer, order), Ok(reply)));
+            drain_text(&mut viewer, task);
+        }
+        viewer.select_all();
+        let selected = viewer.selected_text().unwrap_or_default();
+        assert!(selected.contains("FINAL GRADE"), "selected: {selected:?}");
+        assert_eq!(viewer.markup[&0].annotations[0].contents, "FINAL GRADE");
+    }
+
+    /// Review finding 6: a parse of a page from before an edit, arriving
+    /// after it, does not put the page's earlier look and text back.
+    #[test]
+    fn a_late_parse_does_not_undo_an_edit() {
+        use iced::futures::StreamExt;
+        use prev_pdf::annotation::{Annotation, Kind, new_id};
+        use prev_pdf::worker::Edit;
+        let (_dir, mut viewer) = navigation_pdf();
+        let old = viewer.ensure_display(2);
+        let mut note = Annotation::new(new_id(), Kind::FreeText, Rect::new(40.0, 40.0, 450.0, 100.0));
+        note.contents = "FINAL GRADE".into();
+        let edited = flatten(block_on(viewer.handle.edit(2, Edit::Add(note, None)))).unwrap();
+        let fresh = Arc::clone(&edited.snapshot.as_ref().unwrap().display);
+        let _ = viewer.update(PdfMessage::Edited(editing::Sent::numbered(&viewer, 1), Ok(edited)));
+        let mut stream = iced_runtime::task::into_stream(old).unwrap();
+        while let Some(action) = block_on(stream.next()) {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = viewer.update(message);
+            }
+        }
+        assert!(Arc::ptr_eq(&viewer.displays[&2], &fresh), "the edited page stays");
+        let task = viewer.update(PdfMessage::GoTo { page: 2, point: None });
+        drain_text(&mut viewer, task);
+        viewer.select_all();
+        let selected = viewer.selected_text().unwrap_or_default();
+        assert!(selected.contains("FINAL GRADE"), "selected: {selected:?}");
+    }
+
+    /// Review finding 12: a preview drawn before an edit, arriving after
+    /// it, does not replace the edited page's thumbnail.
+    #[test]
+    fn a_preview_from_before_an_edit_is_not_kept() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let before = viewer.generation(0);
+        let note = prev_pdf::annotation::Annotation::new(
+            prev_pdf::annotation::new_id(),
+            prev_pdf::annotation::Kind::FreeText,
+            Rect::new(40.0, 40.0, 450.0, 100.0),
+        );
+        let edit = prev_pdf::worker::Edit::Add(note, None);
+        let edited = flatten(block_on(viewer.handle.edit(0, edit))).unwrap();
+        let _ = viewer.edited(editing::Sent::plain(&viewer), Ok(edited));
+        let old = Handle::from_rgba(1, 1, vec![1; 4]);
+        let _ = viewer.update(PdfMessage::PreviewReady(0, before, Some(old.clone())));
+        assert!(viewer.previews.get(&0).is_none_or(|kept| kept.id() != old.id()));
+        let new = Handle::from_rgba(1, 1, vec![2; 4]);
+        let _ = viewer.update(PdfMessage::PreviewReady(0, viewer.generation(0), Some(new.clone())));
+        assert_eq!(viewer.previews[&0].id(), new.id());
+    }
+
+    /// Review finding 12: a tile no longer asked for that arrives anyway,
+    /// as a cancelled tile drawn ahead after the scroll turned, is the
+    /// first to go when memory runs short.
+    #[test]
+    fn a_tile_no_longer_asked_for_is_the_first_to_go() {
+        let (_dir, mut viewer) = navigation_pdf();
+        let key = TileKey {
+            page: 0,
+            generation: 0,
+            scale: scale_key(viewer.render_scale()),
+            x: 0,
+            y: 0,
+        };
+        viewer.use_clock = 10;
+        let pixels = Some((Handle::from_rgba(1, 1, vec![0; 4]), 4));
+        let _ = viewer.update(PdfMessage::TileReady(key, Ticket::new(), pixels));
+        assert_eq!(viewer.tiles[&key].2, 0);
+    }
+
+    /// A tile drawn ahead is the first to go when memory runs short, and
+    /// none is drawn ahead once the window's tile memory is three quarters
+    /// full.
+    #[test]
+    fn tiles_ahead_give_way_to_tiles_in_view() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let _ = viewer.update(PdfMessage::ViewChanged(viewer.view));
+        let key = *viewer.ahead_in_flight.iter().next().expect("tiles ahead");
+        let handle = Handle::from_rgba(1, 1, vec![0; 4]);
+        let ticket = viewer.tiles_in_flight[&key].0.clone();
+        let _ = viewer.update(PdfMessage::TileReady(key, ticket, Some((handle, 4))));
+        assert_eq!(viewer.tiles[&key].2, 0, "oldest of all");
+        viewer.tile_bytes = super::super::tile_budget::per_window();
+        let _ = viewer.update(PdfMessage::ScrollBy { dx: 0.0, dy: 1.0 });
+        assert!(viewer.ahead_in_flight.is_empty());
+        viewer.tile_bytes = 4;
+    }
+
+    #[test]
+    fn deleting_a_page_removes_repeated_history_stops() {
+        use iced::futures::StreamExt;
+        let (_dir, mut viewer) = navigation_pdf();
+        viewer.scroll_to(0.0, 125.0);
+        let a = viewer.here().unwrap();
+        let b = (1, a.1);
+        let c = (2, a.1);
+        // From C through B and C, then A through B back to this same A.
+        viewer.back = vec![c, b, c, a, b];
+        viewer.forward = vec![a, b];
+        viewer.selected_pages.insert(1);
+        let mut task = iced_runtime::task::into_stream(viewer.remove_pages()).unwrap();
+        let Some(iced_runtime::Action::Output(removed)) = block_on(task.next()) else {
+            panic!("missing page-edit result")
+        };
+        let _ = viewer.update(removed);
+        assert_eq!(viewer.back, vec![(1, c.1)]);
+        assert!(!viewer.can_go_forward());
+        let _ = viewer.update(PdfMessage::Back);
+        assert_eq!(viewer.current, 1);
+        assert!(!viewer.can_go_back());
+    }
+
+    #[test]
+    fn back_and_forward_follow_jumps_and_restore_scroll_positions() {
+        let (_dir, mut viewer) = navigation_pdf();
+        let available = |v: &PdfViewer| (v.can_go_back(), v.can_go_forward());
+        let jump = |page| PdfMessage::GoTo {
+            page,
+            point: Some(Point::new(0.0, 90.0)),
+        };
+
+        viewer.scroll_to(0.0, 125.0);
+        let origin = viewer.view.y;
+        assert_eq!(available(&viewer), (false, false));
+        let _ = viewer.update(jump(1));
+        let destination = viewer.view.y;
+        assert!(destination > origin);
+        assert_eq!(available(&viewer), (true, false));
+        let _ = viewer.update(PdfMessage::Back);
+        assert!((viewer.view.y - origin).abs() < 0.01);
+        assert_eq!(available(&viewer), (false, true));
+        let _ = viewer.update(PdfMessage::Forward);
+        assert!((viewer.view.y - destination).abs() < 0.01);
+        assert_eq!(available(&viewer), (true, false));
+        let _ = viewer.update(PdfMessage::Back);
+        assert_eq!(available(&viewer), (false, true));
+        let _ = viewer.update(jump(2));
+        assert_eq!(available(&viewer), (true, false));
+
+        let _ = viewer.update(PdfMessage::Back);
+        assert_eq!(available(&viewer), (false, true));
+        viewer.remap(&[Some(0), Some(1)], &Default::default());
+        viewer.info.page_sizes.truncate(2);
+        assert_eq!(available(&viewer), (false, false));
+
+        let point = Point::new(1.0, 75.0);
+        viewer.current = 1;
+        viewer.back = vec![(1, point), (0, point)];
+        viewer.forward = vec![(0, point), (1, point)];
+        viewer.remap(&[Some(1), None], &Default::default());
+        assert_eq!(viewer.back, vec![(0, point)]);
+        assert_eq!(viewer.forward, vec![(0, point)]);
+        let _ = viewer.update(PdfMessage::Back);
+        assert_eq!(viewer.current, 0);
+        assert_eq!(available(&viewer), (false, true));
+
+        viewer.back = vec![(1, point)];
+        viewer.forward.clear();
+        viewer.remap(&[Some(0)], &Default::default());
+        assert_eq!(available(&viewer), (false, false));
+        let _ = viewer.update(PdfMessage::Back);
+        assert_eq!(available(&viewer), (false, false));
+    }
 }

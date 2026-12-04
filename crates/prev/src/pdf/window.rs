@@ -1,7 +1,7 @@
 //! One PDF document window: opening and unlocking, the toolbar, sidebar,
 //! slideshow and printing around the page canvas.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use crate::ui::dir::column;
@@ -24,8 +24,14 @@ use super::viewer::editing::EditMessage;
 use super::viewer::{PdfMessage, PdfViewer, Request, Zoom};
 
 mod drag_ui;
+#[cfg(target_os = "macos")]
+mod first_draw;
 mod markup_ui;
 mod pages_ui;
+#[cfg(all(test, target_os = "macos"))]
+mod place_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod save_tests;
 use crate::i18n::Describe;
 use crate::image::editor::spawn;
 use crate::portal;
@@ -54,6 +60,20 @@ fn write_document(path: &std::path::Path, bytes: &[u8], keep_original: bool) -> 
     prev_store::atomic::write(path, bytes).map_err(|error| error.to_string())
 }
 
+/// `bytes` in a new file only the user can read, deleted when the path
+/// is dropped.
+fn private_copy(bytes: &[u8]) -> Result<tempfile::TempPath, String> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("prev-print-")
+        .suffix(".pdf")
+        .tempfile()
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())?;
+    Ok(file.into_temp_path())
+}
+
 fn engine() -> Arc<dyn Engine> {
     static ENGINE: OnceLock<Arc<dyn Engine>> = OnceLock::new();
     Arc::clone(ENGINE.get_or_init(|| Arc::new(MupdfEngine)))
@@ -61,8 +81,36 @@ fn engine() -> Arc<dyn Engine> {
 
 fn render_pool() -> Arc<RenderPool> {
     static POOL: OnceLock<Arc<RenderPool>> = OnceLock::new();
-    Arc::clone(POOL.get_or_init(|| RenderPool::new(RenderPool::default_threads())))
+    Arc::clone(POOL.get_or_init(|| RenderPool::new(render_threads())))
 }
+
+/// Threads that draw PDF pages. On a Mac, all of its cores but
+/// [`RENDER_CORES_LEFT`], up to [`RENDER_THREADS_MAX`]: Apple Silicon's
+/// second core group is fast too, and a full-screen page on a Retina
+/// display is 35 to 60 tiles. Elsewhere, the engine's own choice.
+#[cfg(target_os = "macos")]
+fn render_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |count| count.get().saturating_sub(RENDER_CORES_LEFT))
+        .clamp(1, RENDER_THREADS_MAX)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_threads() -> usize {
+    RenderPool::default_threads()
+}
+
+/// Cores left for the interface, the document threads and the system.
+#[cfg(target_os = "macos")]
+const RENDER_CORES_LEFT: usize = 4;
+/// Chosen by measuring on an 18-core M5 Pro; see `crates/prev-speed`.
+#[cfg(target_os = "macos")]
+const RENDER_THREADS_MAX: usize = 14;
+
+/// The smallest a document window gets: room for the PDF toolbar's
+/// "More" button whole, with floating bars too, which keep a margin and a
+/// padding on each side.
+pub const MIN_WINDOW: iced::Size = iced::Size::new(420.0, 320.0);
 
 /// The search field in the toolbar, and how much wider it grows when
 /// there is room.
@@ -70,6 +118,8 @@ const SEARCH_WIDTH: f32 = 200.0;
 const SEARCH_GROWTH: f32 = 160.0;
 /// When the search field moves into "More", among the toolbar's slots.
 const SEARCH_SLOT_ORDER: u8 = 4;
+/// Back and Forward move together after the other optional tools.
+const NAVIGATION_SLOT_ORDER: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bar {
@@ -103,6 +153,11 @@ pub enum Message {
     SubmitPassword,
     Unlocked(Result<Option<DocumentInfo>, String>),
     Viewer(PdfMessage),
+    #[cfg(target_os = "macos")]
+    ContextMenu {
+        x: f32,
+        y: f32,
+    },
     ShowSidebar(Option<Sidebar>),
     ThumbnailsScrolled(Viewport),
     PageInputChanged(String),
@@ -112,6 +167,9 @@ pub enum Message {
     OutlineLoaded(Vec<OutlineItem>),
     BenchIdleDone,
     Print,
+    /// A copy of the document as shown, edits included, written to a
+    /// private file for printing; the file goes when the message does.
+    PrintReady(Result<Arc<tempfile::TempPath>, String>),
     PrintFinished(Result<(), String>),
     OpenUriFinished(Result<(), String>),
     DismissNotice,
@@ -119,6 +177,11 @@ pub enum Message {
     InspectorResized(Drag),
     AutosaveDue(u64),
     Saved(u64, Result<(), String>),
+    /// A save found nothing the file lacked, by the engine's account,
+    /// and wrote nothing.
+    SavedNothing(u64),
+    /// The answer to closing with edits prev could not write.
+    Unsaved(UnsavedChoice),
     ToggleMarkupBar,
     Overflow(Option<Bar>),
     Menu(Option<Menu>),
@@ -207,6 +270,14 @@ pub enum Effect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeChoice(pub ViewMode);
 
+/// What to do on closing a window whose edits prev could not write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsavedChoice {
+    Cancel,
+    Discard,
+    Export,
+}
+
 impl ModeChoice {
     fn label(self) -> String {
         match self.0 {
@@ -237,6 +308,8 @@ pub struct PdfWindow {
     sidebar: Option<Sidebar>,
     sidebar_width: Width,
     canvas_id: Id,
+    #[cfg(target_os = "macos")]
+    first_draw: first_draw::FirstDraw,
     search_id: Id,
     thumbnails_id: Id,
     /// Scroll offset and height of the thumbnail list.
@@ -253,7 +326,25 @@ pub struct PdfWindow {
     effects: Vec<Effect>,
     save_generation: u64,
     saved_generation: u64,
+    /// A whole-document PDF export (no page selection; plain, password,
+    /// flattened or reduced) has been asked for in this window, after
+    /// which the file may never receive later edits intact. Set once and
+    /// never cleared; only File > Share reads it.
+    exported_unwritten: bool,
     original_kept: bool,
+    /// Saves asked of the document thread whose answer has not come.
+    saves_running: usize,
+    /// The last save failed and none has written the file since, so the
+    /// document may hold edits the file lacks even when the engine finds
+    /// nothing more to write.
+    save_failed: bool,
+    /// Asking whether to close without the edits prev could not write.
+    unsaved_prompt: bool,
+    /// The reader chose to close without them.
+    discarded: bool,
+    /// A notice that stays until dismissed: a save failed, so nothing
+    /// more is written to the file.
+    lasting_notice: Option<String>,
     markup_bar: bool,
     menu: Option<Menu>,
     /// The toolbar whose "More" menu is open.
@@ -315,9 +406,62 @@ pub struct MarkupParts<'a> {
 }
 
 impl PdfWindow {
+    /// When the reading place may be kept as the title bar appears or goes
+    /// (going into full screen or out of it), what is shown, to be kept
+    /// only if the same was shown the frame before; `None` when the window
+    /// is to start afresh at the top, as the installed build always did.
+    ///
+    /// Kept only in the one case where, after the viewer's own resize (it
+    /// keeps the point at the top-left corner of its last recorded view on
+    /// the page nearest it, `hit_nearest`), a page is certainly in view and
+    /// the page counter, which Continuous takes from the pages in view, is
+    /// one of them. All of these, read from the viewer as it is:
+    ///
+    /// - a document open, not in a slideshow, no zoom still being centred,
+    ///   and a view recorded;
+    /// - Continuous;
+    /// - no page picked in the sidebar;
+    /// - every page laid out, all of the same width (half a pixel);
+    /// - the view not scrolled sideways (half a pixel);
+    /// - the view's top at least a pixel short of the furthest the pages
+    ///   can be scrolled at its height, so that the scroller cannot hold a
+    ///   larger offset than the one shown;
+    /// - the view's top at least a pixel above the bottom of the page the
+    ///   resize keeps its place on.
+    ///
+    /// What is shown is the open document (a new one, read again from
+    /// disk, is another), its latest edit, and its pages and their sizes
+    /// and labels.
+    pub fn place_to_keep(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if self.in_slideshow() {
+            return None;
+        }
+        let viewer = self.viewer()?;
+        if !viewer.can_keep_place() {
+            return None;
+        }
+        let mut shown = std::hash::DefaultHasher::new();
+        // A document opened or read again is a new viewer, made while the
+        // one before still exists, so at another address.
+        (viewer as *const PdfViewer as usize).hash(&mut shown);
+        self.save_generation.hash(&mut shown);
+        for size in &viewer.info.page_sizes {
+            (size.width.to_bits(), size.height.to_bits()).hash(&mut shown);
+        }
+        viewer.info.page_labels.hash(&mut shown);
+        Some(shown.finish())
+    }
+
     /// The notice showing, if any.
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
+    }
+
+    /// The notice the window shows: a passing one, or else the one that
+    /// stays until dismissed.
+    pub fn shown_notice(&self) -> Option<&str> {
+        self.notice.as_deref().or(self.lasting_notice.as_deref())
     }
 
     /// Clears the notice if it is still `text`.
@@ -327,14 +471,23 @@ impl PdfWindow {
         }
     }
 
+    /// Resolves just after page zero first draws pixels in its document canvas.
+    #[cfg(target_os = "macos")]
+    pub fn observe_first_page(&self) -> iced::futures::channel::oneshot::Receiver<()> {
+        self.first_draw.watch()
+    }
+
     pub fn open(path: PathBuf) -> (Self, Task<Message>) {
         let (handle, opened) = DocumentHandle::open(engine(), path.clone());
         let window = Self {
+            lasting_notice: None,
             path,
             state: State::Opening(handle),
             sidebar: None,
             sidebar_width: SIDEBAR_WIDTH,
             canvas_id: Id::unique(),
+            #[cfg(target_os = "macos")]
+            first_draw: Default::default(),
             search_id: Id::unique(),
             thumbnails_id: Id::unique(),
             thumbnails_view: (0.0, 600.0),
@@ -349,7 +502,12 @@ impl PdfWindow {
             effects: Vec::new(),
             save_generation: 0,
             saved_generation: 0,
+            exported_unwritten: false,
             original_kept: false,
+            saves_running: 0,
+            save_failed: false,
+            unsaved_prompt: false,
+            discarded: false,
             markup_bar: false,
             menu: None,
             overflow: None,
@@ -459,6 +617,35 @@ impl PdfWindow {
         self.save_generation
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn share_status(&self) -> crate::share_macos::ShareStatus {
+        // Text being typed goes in as an edit when Share writes first.
+        let typing = self.is_typing();
+        crate::share_macos::ShareStatus {
+            edited: self.save_generation + u64::from(typing),
+            saved: self.saved_generation,
+            draft: false,
+            stale: self.exported_unwritten,
+        }
+    }
+
+    /// Whether text is being typed in a note or form field.
+    pub fn is_typing(&self) -> bool {
+        self.viewer()
+            .is_some_and(|v| v.edit.text.is_some() || v.edit.field.is_some())
+    }
+
+    /// The file the window shows.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Notes, for File > Share, that a whole-document PDF export is being
+    /// asked for: Share stays off for this window until it closes.
+    pub fn note_whole_export(&mut self) {
+        self.exported_unwritten = true;
+    }
+
     /// The zoom, in view pixels per page point.
     pub fn zoom(&self) -> Option<f32> {
         match &self.state {
@@ -547,6 +734,7 @@ impl PdfWindow {
             || self.export_dialog.is_some()
             || self.redact_confirm
             || self.signature_dialog.is_some()
+            || self.unsaved_prompt
     }
 
     /// Whether thumbnails are being pressed or dragged, so the app sends
@@ -593,6 +781,33 @@ impl PdfWindow {
         self.viewer_update(PdfMessage::DeviceScale(scale))
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn context_menu(&mut self, surface: usize, x: f32, y: f32) -> Task<Message> {
+        use super::context_macos::{self, Command};
+        use super::markup::Tool;
+        use prev_pdf::annotation::TextMarkup;
+        let State::Ready(viewer) = &mut self.state else {
+            return Task::none();
+        };
+        let link = viewer.link_at(x, y);
+        let message = match context_macos::choose(surface, viewer, link.is_some()) {
+            Some(Command::Copy) => return viewer.copy_selection().map(Message::Viewer),
+            Some(Command::Highlight) => {
+                PdfMessage::Editing(EditMessage::SetTool(Tool::Highlight(TextMarkup::Highlight)))
+            }
+            Some(Command::OpenLink) => match link {
+                Some(target) => PdfMessage::FollowLink(target),
+                None => return Task::none(),
+            },
+            Some(Command::Back) => PdfMessage::Back,
+            Some(Command::Forward) => PdfMessage::Forward,
+            Some(Command::ZoomIn) => PdfMessage::Zoom(Zoom::In),
+            Some(Command::ZoomOut) => PdfMessage::Zoom(Zoom::Out),
+            Some(Command::LookUp) | None => return Task::none(),
+        };
+        self.viewer_update(message)
+    }
+
     fn viewer_update(&mut self, message: PdfMessage) -> Task<Message> {
         if let Some(task) = self.image_to_panel(&message) {
             return task;
@@ -636,9 +851,13 @@ impl PdfWindow {
             focus.push(operation::select_all(self.field_input_id.clone()));
         }
         let task = Task::batch(std::iter::once(task).chain(focus));
+        let had_selection = !viewer.selected_pages.is_empty();
         // Moving elsewhere in the document leaves the chosen pages behind.
         if viewer.current != page_before && !viewer.selected_pages.contains(&viewer.current) {
             viewer.selected_pages.clear();
+        }
+        if had_selection && viewer.selected_pages.is_empty() {
+            viewer.selection_cleared();
         }
         let requests = viewer.take_requests();
         let follow = if viewer.current == page_before {
@@ -739,12 +958,144 @@ impl PdfWindow {
         }
     }
 
-    /// Saves edits the autosave has not written yet, for a closing window.
+    /// Saves edits the autosave has not written yet, for a closing window,
+    /// unless the reader chose to close without them.
     pub fn flush(&mut self) -> Option<Task<Message>> {
-        (!self.image_mode && self.save_generation > self.saved_generation).then(|| {
+        let owed = self.save_generation > self.saved_generation;
+        (!self.image_mode && !self.discarded && owed).then(|| {
             let generation = self.save_generation;
             self.autosave(generation)
         })
+    }
+
+    /// For a window about to close, or prev about to quit: text being
+    /// typed in a note or field goes in as an edit, then the document
+    /// thread writes all it holds, edits the window has not heard back
+    /// about yet included, as it takes requests in order. With nothing
+    /// to write it writes nothing.
+    pub fn save_everything(&mut self) -> Task<Message> {
+        let commit = self.commit_typing();
+        // After a failed write the document thread writes the original no
+        // more (a retry could leave it unreadable), so closing asks
+        // instead; the text typed is in the document all the same, for
+        // Export a Copy.
+        if self.image_mode || self.discarded || self.save_failed {
+            return commit;
+        }
+        let generation = self.save_generation;
+        Task::batch([commit, self.write(generation)])
+    }
+
+    /// Text being typed in a note or form field goes into the document,
+    /// ahead of anything asked of the document thread after.
+    pub fn commit_typing(&mut self) -> Task<Message> {
+        if self.image_mode || !matches!(self.state, State::Ready(_)) {
+            return Task::none();
+        }
+        Task::batch([
+            self.viewer_update(PdfMessage::Editing(EditMessage::CommitText)),
+            self.viewer_update(PdfMessage::Editing(EditMessage::CommitField)),
+        ])
+    }
+
+    /// How far the file is from holding every edit the window shows.
+    pub fn save_state(&self) -> crate::saving::SaveState {
+        use crate::saving::SaveState;
+        let State::Ready(viewer) = &self.state else {
+            return SaveState::Saved;
+        };
+        if self.image_mode || self.discarded {
+            return SaveState::Saved;
+        }
+        if self.saves_running > 0 {
+            return SaveState::Saving;
+        }
+        // Edits owed are asked of the document thread first, which knows
+        // of those the window has not heard back about.
+        if self.save_failed {
+            return SaveState::Failed;
+        }
+        let typing = viewer.edit.text.is_some() || viewer.edit.field.is_some();
+        if self.save_generation > self.saved_generation || typing {
+            return SaveState::Owed;
+        }
+        SaveState::Saved
+    }
+
+    /// Prints a copy of the whole document as the window shows it, made
+    /// by the document thread once every edit asked of it is in, text
+    /// being typed included, with its layers shown and hidden as on
+    /// screen. Never the file itself: it may lack edits not yet written.
+    /// Printing writes nothing to the file.
+    fn print(&mut self) -> Task<Message> {
+        let commit = self.commit_typing();
+        let State::Ready(viewer) = &self.state else {
+            return commit;
+        };
+        if viewer.page_count() == 0 {
+            return commit;
+        }
+        let receiver = viewer.handle.print_copy();
+        let copy = Task::perform(
+            async move {
+                let bytes = flatten(receiver.await)
+                    .map_err(|error| crate::fl!("print-failed", error = error.describe()))?;
+                spawn(move || {
+                    private_copy(&bytes)
+                        .map(Arc::new)
+                        .map_err(|error| crate::fl!("print-failed", error = error))
+                })
+                .await
+                .unwrap_or_else(|_| Err(crate::fl!("print-stopped")))
+            },
+            Message::PrintReady,
+        );
+        Task::batch([commit, copy])
+    }
+
+    /// Asks whether to close without the edits prev could not write,
+    /// offering to export a copy that holds them.
+    pub fn ask_unsaved(&mut self) {
+        self.unsaved_prompt = true;
+    }
+
+    fn unsaved_choice(&mut self, choice: UnsavedChoice) -> Task<Message> {
+        self.unsaved_prompt = false;
+        match choice {
+            UnsavedChoice::Cancel => Task::none(),
+            UnsavedChoice::Discard => {
+                self.discarded = true;
+                Task::done(Message::CloseWindow)
+            }
+            UnsavedChoice::Export => {
+                let task = self.page_action(PageAction::Export);
+                // Everything the window holds, whatever pages are selected.
+                if let Some(export) = self.export_dialog.as_mut() {
+                    export.selected_only = false;
+                }
+                task
+            }
+        }
+    }
+
+    fn unsaved_dialog<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        component::dialog(
+            base,
+            Some(Icon::Warning),
+            crate::fl!("pdf-unsaved-title"),
+            crate::fl!("pdf-unsaved-failed"),
+            vec![
+                ui::button(Kind::Text, crate::fl!("common-cancel"))
+                    .on_press(Message::Unsaved(UnsavedChoice::Cancel))
+                    .into(),
+                ui::button(Kind::Text, crate::fl!("pdf-unsaved-discard"))
+                    .on_press(Message::Unsaved(UnsavedChoice::Discard))
+                    .into(),
+                ui::button(Kind::Filled, crate::fl!("pdf-unsaved-export"))
+                    .on_press(Message::Unsaved(UnsavedChoice::Export))
+                    .into(),
+            ],
+        )
     }
 
     /// Writes the document with its edits in place, keeping the original
@@ -753,14 +1104,30 @@ impl PdfWindow {
         if generation != self.save_generation {
             return Task::none();
         }
+        self.write(generation)
+    }
+
+    /// Asks the document thread to write the document if it has changes,
+    /// answering whether it wrote.
+    fn write(&mut self, generation: u64) -> Task<Message> {
         let State::Ready(viewer) = &self.state else {
             return Task::none();
         };
+        // After a failed write the document thread writes the file no
+        // more.
+        if self.save_failed {
+            return Task::none();
+        }
         let path = self.path.clone();
         let keep_original = !self.original_kept;
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let written = Arc::clone(&wrote);
         let receiver = viewer.handle.save(Box::new(move |bytes| {
-            write_document(&path, bytes, keep_original)
+            write_document(&path, bytes, keep_original)?;
+            written.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         }));
+        self.saves_running += 1;
         Task::perform(
             async move {
                 match receiver.await {
@@ -768,12 +1135,19 @@ impl PdfWindow {
                     Err(_) => Err(crate::fl!("pdf-document-closed")),
                 }
             },
-            move |result| Message::Saved(generation, result),
+            move |result| match result {
+                Ok(()) if !wrote.load(std::sync::atomic::Ordering::SeqCst) => {
+                    Message::SavedNothing(generation)
+                }
+                result => Message::Saved(generation, result),
+            },
         )
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            #[cfg(target_os = "macos")]
+            Message::ContextMenu { .. } => Task::none(), // The app supplies the native view.
             Message::Opened(Ok(Opened::Ready(info))) => self.ready(info),
             Message::Opened(Ok(Opened::NeedsPassword)) => {
                 if let State::Opening(handle) = &self.state {
@@ -880,19 +1254,26 @@ impl PdfWindow {
                 self.toggle_bookmark(page);
                 Task::none()
             }
-            Message::Print => {
-                let path = self.path.clone();
+            Message::Print => self.print(),
+            Message::PrintReady(Ok(file)) => {
                 let title = self
                     .path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let print = Task::perform(portal::print(path, title), Message::PrintFinished);
-                // The file is printed, so edits not yet saved go in first.
-                match self.flush() {
-                    Some(save) => save.chain(print),
-                    None => print,
-                }
+                Task::perform(
+                    async move {
+                        let printed = portal::print(file.to_path_buf(), title).await;
+                        // The copy is deleted once printing is done with it.
+                        drop(file);
+                        printed
+                    },
+                    Message::PrintFinished,
+                )
+            }
+            Message::PrintReady(Err(error)) => {
+                self.notice = Some(error);
+                Task::none()
             }
             Message::AutosaveDue(generation) => self.autosave(generation),
             Message::Pasted(result) => self.pasted(result),
@@ -907,12 +1288,30 @@ impl PdfWindow {
                 Task::none()
             }
             Message::Saved(generation, result) => {
+                self.saves_running = self.saves_running.saturating_sub(1);
                 match result {
                     Ok(()) => {
                         self.original_kept = true;
+                        self.save_failed = false;
                         self.saved_generation = self.saved_generation.max(generation);
                     }
-                    Err(error) => self.notice = Some(crate::fl!("pdf-save-failed", error = error)),
+                    Err(error) => {
+                        self.save_failed = true;
+                        self.notice = Some(crate::fl!("pdf-save-failed", error = error));
+                        // Stays once the passing notice goes: nothing more
+                        // is written to the file from here.
+                        self.lasting_notice = Some(crate::fl!("pdf-save-stopped"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SavedNothing(generation) => {
+                self.saves_running = self.saves_running.saturating_sub(1);
+                if self.save_failed {
+                    // The failed write's edits are only in the window.
+                    self.notice = Some(crate::fl!("pdf-save-unwritten"));
+                } else {
+                    self.saved_generation = self.saved_generation.max(generation);
                 }
                 Task::none()
             }
@@ -930,7 +1329,9 @@ impl PdfWindow {
                 Task::none()
             }
             Message::DismissNotice => {
-                self.notice = None;
+                if self.notice.take().is_none() {
+                    self.lasting_notice = None;
+                }
                 Task::none()
             }
             Message::Overflow(bar) => {
@@ -993,6 +1394,7 @@ impl PdfWindow {
                 Task::none()
             }
             Message::ApplyRedactions => self.apply_redactions(),
+            Message::Unsaved(choice) => self.unsaved_choice(choice),
             Message::DroppedPdfs(choice) => self.dropped_pdfs_choice(choice),
             Message::AnnotationRendered(result, gap, page, id, moving) => {
                 self.annotation_rendered(result, gap, page, id, moving)
@@ -1124,6 +1526,10 @@ impl PdfWindow {
                 self.export_dialog = None;
                 Task::none()
             }
+            Action::Escape if self.unsaved_prompt => {
+                self.unsaved_prompt = false;
+                Task::none()
+            }
             Action::Escape if self.redact_confirm => {
                 self.redact_confirm = false;
                 Task::none()
@@ -1136,7 +1542,11 @@ impl PdfWindow {
                 viewer.select_all();
                 Task::none()
             }
-            Action::Find => operation::focus(self.search_id.clone()),
+            // The search so far chosen, so typing replaces it.
+            Action::Find => Task::batch([
+                operation::focus(self.search_id.clone()),
+                operation::select_all(self.search_id.clone()),
+            ]),
             Action::FindNext => self.viewer_update(PdfMessage::NextMatch),
             Action::FindPrevious => self.viewer_update(PdfMessage::PreviousMatch),
             Action::ZoomIn => self.viewer_update(PdfMessage::Zoom(Zoom::In)),
@@ -1168,6 +1578,8 @@ impl PdfWindow {
             }
             Action::NextPage => self.viewer_update(PdfMessage::NextPage),
             Action::PreviousPage => self.viewer_update(PdfMessage::PreviousPage),
+            Action::Back => self.viewer_update(PdfMessage::Back),
+            Action::Forward => self.viewer_update(PdfMessage::Forward),
             Action::FirstPage => self.viewer_update(PdfMessage::GoTo {
                 page: 0,
                 point: None,
@@ -1445,7 +1857,7 @@ impl PdfWindow {
         let full = || Element::from(space().width(Fill).height(Fill));
         // Layers over the document are always in the tree, empty when not
         // shown, so opening one keeps the scroll position underneath.
-        let notice: Element<'_, Message> = match &self.notice {
+        let notice: Element<'_, Message> = match self.shown_notice() {
             Some(notice) => component::snackbar_above_bar(
                 full(),
                 notice,
@@ -1454,7 +1866,9 @@ impl PdfWindow {
             ),
             None => space().into(),
         };
-        let dialog: Element<'_, Message> = if self.signature_dialog.is_some() {
+        let dialog: Element<'_, Message> = if self.unsaved_prompt {
+            self.unsaved_dialog(full())
+        } else if self.signature_dialog.is_some() {
             self.signature_dialog_view(full())
         } else if self.redact_confirm {
             self.redact_dialog(full())
@@ -1511,6 +1925,10 @@ impl PdfWindow {
         backdrop: Option<Color>,
     ) -> Element<'a, Message> {
         let mut canvas = PageCanvas::new(viewer, Message::Viewer);
+        #[cfg(target_os = "macos")]
+        if !self.image_mode {
+            canvas.on_context = Some(|x, y| Message::ContextMenu { x, y });
+        }
         if let Some(color) = backdrop {
             canvas = canvas.backdrop(color);
         }
@@ -1519,6 +1937,8 @@ impl PdfWindow {
         } else {
             component::thin_scrollbar()
         };
+        #[cfg(target_os = "macos")]
+        let canvas = self.first_draw.observe(canvas, viewer);
         let scroll = scrollable(canvas)
             .id(self.canvas_id.clone())
             .direction(Direction::Both {
@@ -1528,11 +1948,26 @@ impl PdfWindow {
             .style(style::scrollbar)
             .width(Fill)
             .height(Fill);
+        // The one scroller whose place full screen may keep.
+        let scroll = ui::renew::Carried::new(scroll);
         if backdrop.is_some() {
             return scroll.into();
         }
         let scroll = ui::probe::probe(scroll, &self.canvas_bounds);
-        let editors = self.page_editors(viewer).unwrap_or_else(|| space().into());
+        let editors = self.page_editors(viewer);
+        #[cfg(target_os = "macos")]
+        if !self.image_mode
+            && let Some(editor) = editors
+        {
+            let gestures = iced::widget::canvas(super::context_macos::EditorMenu {
+                viewer,
+                modifiers: self.modifiers,
+            })
+            .width(Fill)
+            .height(Fill);
+            return iced::widget::stack![scroll, editor, gestures].into();
+        }
+        let editors = editors.unwrap_or_else(|| space().into());
         iced::widget::stack![scroll, editors].into()
     }
 
@@ -1673,6 +2108,12 @@ impl PdfWindow {
                 TOOL_WIDTH * 2.0 + 4.0 + DIVIDER_WIDTH + 8.0,
                 None,
             ),
+            // The navigation pair gets text labels when it moves into More.
+            (
+                space().into(),
+                TOOL_WIDTH * 2.0 + 4.0,
+                Some(NAVIGATION_SLOT_ORDER),
+            ),
             (
                 row![
                     {
@@ -1744,6 +2185,7 @@ impl PdfWindow {
                 ),
             ])
         };
+        let page_tools = slots.len();
         slots.extend([
             (
                 component::group([
@@ -1784,7 +2226,7 @@ impl PdfWindow {
                     ),
                 ]),
                 DIVIDER_WIDTH + TOOL_WIDTH * 3.0 + 16.0,
-                None,
+                Some(8),
             ),
             // Made once the room left over is known.
             (space().into(), SEARCH_WIDTH, Some(SEARCH_SLOT_ORDER)),
@@ -1810,7 +2252,7 @@ impl PdfWindow {
                     ),
                 ]),
                 TOOL_WIDTH * 2.0 + 4.0,
-                None,
+                Some(7),
             ),
         ]);
         // The window's own buttons end the bar, after More.
@@ -1850,14 +2292,17 @@ impl PdfWindow {
         }
         // The right side: page tools, then the panels, set apart from the
         // page tools while both are shown.
-        let right = 5;
-        let page_tools = right;
         let page_tools_shown = shown[page_tools];
         let mut bar = crate::line![].spacing(8).align_y(Center);
         let mut hidden = Vec::new();
-        for (index, ((element, _, _), shown)) in slots.into_iter().zip(shown).enumerate() {
+        for (index, ((element, _, order), shown)) in slots.into_iter().zip(shown).enumerate() {
+            let element = if order == Some(NAVIGATION_SLOT_ORDER) {
+                navigation_tools(viewer, !shown)
+            } else {
+                element
+            };
             // Page tools, the markup button and search bar sit on the right.
-            if index == right {
+            if index == page_tools {
                 bar = bar.push(space::horizontal());
             }
             if index == page_tools + 1 && page_tools_shown {
@@ -2118,6 +2563,48 @@ impl PdfWindow {
     }
 }
 
+/// History buttons share the shortcuts' messages and show their current bindings.
+fn navigation_tools(viewer: &PdfViewer, in_menu: bool) -> Element<'static, Message> {
+    let buttons = [
+        (
+            Icon::ChevronLeft,
+            crate::fl!("menu-back"),
+            Action::Back,
+            viewer.can_go_back(),
+            PdfMessage::Back,
+        ),
+        (
+            Icon::ChevronRight,
+            crate::fl!("menu-forward"),
+            Action::Forward,
+            viewer.can_go_forward(),
+            PdfMessage::Forward,
+        ),
+    ]
+    .into_iter()
+    .map(|(icon, name, action, available, travel)| {
+        let tip = match crate::shortcuts::label(action) {
+            Some(keys) => format!("{name}  \u{2066}{keys}\u{2069}"),
+            None => name.clone(),
+        };
+        let message = available.then_some(Message::Viewer(travel));
+        if in_menu {
+            component::tip(
+                ui::with_icon(Kind::Row, icon, name).on_press_maybe(message),
+                tip,
+            )
+        } else {
+            component::tool(icon, tip, message)
+        }
+    });
+    if in_menu {
+        let _reading = ui::dir::reading();
+        column(buttons).into()
+    } else {
+        component::group(buttons)
+    }
+}
+
 fn thumbnail_height(size: &prev_pdf::geometry::Size, width: f32) -> f32 {
     width * size.height / size.width.max(1.0)
 }
@@ -2245,4 +2732,421 @@ fn resolve_page(input: &str, viewer: &PdfViewer) -> Option<usize> {
     (1..=viewer.page_count())
         .contains(&number)
         .then(|| number - 1)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) mod tests {
+    use super::*;
+    pub(super) fn test_output<T>(task: iced::Task<T>) -> T {
+        use iced::futures::{StreamExt, executor::block_on};
+        let mut stream = iced_runtime::task::into_stream(task).expect("expected a task");
+        match block_on(stream.next()) {
+            Some(iced_runtime::Action::Output(message)) => message,
+            _ => panic!("expected a window message"),
+        }
+    }
+    use prev_pdf::{engine::Bitmap, geometry::Size};
+
+    #[test]
+    fn share_uses_pdf_and_image_save_acknowledgements() {
+        use crate::image::window::{Edit, ImageWindow, Message as ImageMessage, Source};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pdf, _) = PdfWindow::open(dir.path().join("paper.pdf"));
+        assert!(pdf.share_status().permits(true));
+        assert!(!pdf.share_status().permits(false));
+        // Acknowledged redactions use this same Changed request. Enqueuing
+        // a write and receiving a write error both leave its generation unpaid.
+        let _ = pdf.perform_request(Request::Changed);
+        assert!(!pdf.share_status().permits(true));
+        let _ = pdf.update(Message::Saved(1, Err("write failed".into())));
+        assert!(!pdf.share_status().permits(true));
+        let _ = pdf.update(Message::Saved(1, Ok(())));
+        assert!(pdf.share_status().permits(true));
+
+        let path = dir.path().join("image.png");
+        ::image::RgbaImage::new(2, 3).save(&path).unwrap();
+        let (mut image, load) =
+            ImageWindow::open(vec![(path, Source::Raster(prev_image::ImageFormat::Png))]);
+        let _ = image.update(test_output(load));
+        assert!(image.share_status().permits(true));
+        assert!(!image.share_status().permits(false));
+        let _ = image.update(ImageMessage::Edit(Edit::RotateRight));
+        assert!(!image.share_status().permits(true));
+        let _ = image.update(ImageMessage::Saved(0, 1, Err("write failed".into())));
+        assert!(!image.share_status().permits(true));
+        let _ = image.update(ImageMessage::Saved(0, 1, Ok(())));
+        assert!(image.share_status().permits(true));
+    }
+
+    /// Every message `task` gives, each task run to its end.
+    fn all_outputs<T: 'static>(task: iced::Task<T>) -> Vec<T> {
+        use iced::futures::{StreamExt, executor::block_on};
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        block_on(stream.collect::<Vec<_>>())
+            .into_iter()
+            .filter_map(|action| match action {
+                iced_runtime::Action::Output(message) => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn share_stays_off_while_an_image_shows_markup() {
+        use crate::image::window::{ImageWindow, Message as ImageMessage, Source};
+        use crate::pdf::viewer::editing::AgentEdit;
+        use prev_pdf::annotation::{Annotation, Kind, new_id};
+        use prev_pdf::geometry::Rect;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graded.png");
+        ::image::RgbaImage::from_pixel(100, 150, ::image::Rgba([255; 4]))
+            .save(&path)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (mut image, load) = ImageWindow::open(vec![(
+            path.clone(),
+            Source::Raster(prev_image::ImageFormat::Png),
+        )]);
+        for message in all_outputs(load) {
+            let _ = image.update(message);
+        }
+        for message in all_outputs(image.update(ImageMessage::ToggleMarkup)) {
+            for message in all_outputs(image.update(message)) {
+                let _ = image.update(message);
+            }
+        }
+        // Open markup with nothing on it holds nothing the file lacks.
+        assert!(image.markup_shown());
+        assert!(image.share_status().permits(true));
+        let mut note = Annotation::new(new_id(), Kind::Note, Rect::new(10., 10., 35., 35.));
+        note.contents = "Grade B".into();
+        let add = Message::Edit(EditMessage::Agent(Box::new(AgentEdit::Add {
+            page: 0,
+            annotation: note,
+        })));
+        for message in all_outputs(image.update(ImageMessage::Markup(0, add))) {
+            let _ = image.update(message);
+        }
+        assert!(!image.share_status().permits(true));
+        // The image's file is as it was, and closing asks about the markup.
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!image.request_close());
+    }
+
+    /// Asks `pdf` for an export to `name` in `dir` with the dialog's
+    /// `choices`, and runs it, giving the messages it ends with, not yet
+    /// delivered.
+    fn export_with(
+        pdf: &mut PdfWindow,
+        dir: &tempfile::TempDir,
+        choices: &[ExportMessage],
+        name: &str,
+    ) -> Vec<Message> {
+        let _ = pdf.update(Message::PageAction(PageAction::Export));
+        for choice in choices {
+            let _ = pdf.update(Message::Export(choice.clone()));
+        }
+        let target = dir.path().join(name);
+        all_outputs(pdf.update(Message::Export(ExportMessage::Target(Ok(Some(target))))))
+    }
+
+    fn deliver(pdf: &mut PdfWindow, messages: Vec<Message>) {
+        for message in messages {
+            let _ = pdf.update(message);
+        }
+    }
+
+    /// Once a whole-document PDF export has been asked for, File > Share
+    /// stays off for the window until it closes, whatever kind of export
+    /// it was and whether or not anything was unwritten; an export of
+    /// selected pages leaves Share as it was.
+    #[test]
+    fn share_stays_off_after_any_whole_export_is_asked_for() {
+        let password = [
+            ExportMessage::Encrypt(true),
+            ExportMessage::Password("pass".into()),
+            ExportMessage::Confirm("pass".into()),
+        ];
+        let cases: [(&str, Vec<ExportMessage>, bool); 5] = [
+            ("plain", vec![], false),
+            ("password", password.to_vec(), false),
+            ("flatten", vec![ExportMessage::Flatten(true)], false),
+            ("reduce", vec![ExportMessage::Reduce(true)], false),
+            (
+                "selected pages",
+                vec![ExportMessage::SelectedOnly(true)],
+                true,
+            ),
+        ];
+        for (name, choices, shareable) in cases {
+            let (dir, mut pdf) = open_test_pdf();
+            // Never exported: Share is on.
+            assert!(pdf.share_status().permits(true), "{name}");
+            // Every edit written: the generations are equal throughout.
+            let _ = pdf.perform_request(Request::Changed);
+            let _ = pdf.update(Message::Saved(1, Ok(())));
+            assert!(pdf.share_status().permits(true), "{name}");
+            let done = export_with(&mut pdf, &dir, &choices, "out.pdf");
+            assert_eq!(pdf.share_status().permits(true), shareable, "{name}");
+            assert!(dir.path().join("out.pdf").is_file(), "{name}");
+            deliver(&mut pdf, done);
+            let status = pdf.share_status();
+            assert_eq!((status.edited, status.saved), (1, 1), "{name}");
+            assert_eq!(status.permits(true), shareable, "{name}");
+            // Later edits, saves and exports never turn it back on.
+            let _ = pdf.perform_request(Request::Changed);
+            let _ = pdf.update(Message::Saved(2, Ok(())));
+            let done = export_with(
+                &mut pdf,
+                &dir,
+                &[ExportMessage::SelectedOnly(true)],
+                "pages.pdf",
+            );
+            deliver(&mut pdf, done);
+            assert_eq!(pdf.share_status().permits(true), shareable, "{name}");
+        }
+    }
+
+    /// A whole export that fails to write still keeps Share off: it was
+    /// asked for, and the engine may have touched the open document.
+    #[test]
+    fn share_stays_off_after_a_whole_export_that_failed() {
+        let (dir, mut pdf) = open_test_pdf();
+        let missing = dir.path().join("missing-folder");
+        let _ = pdf.update(Message::PageAction(PageAction::Export));
+        let done = all_outputs(pdf.update(Message::Export(ExportMessage::Target(Ok(Some(
+            missing.join("out.pdf"),
+        ))))));
+        assert!(!missing.exists());
+        assert!(
+            done.iter()
+                .any(|message| matches!(message, Message::Export(ExportMessage::Done(Err(_))))),
+            "the export should report failing"
+        );
+        deliver(&mut pdf, done);
+        assert!(!pdf.share_status().permits(true));
+        // The automation tool notes its whole exports the same way.
+        let (_dir, mut pdf) = open_test_pdf();
+        pdf.note_whole_export();
+        assert!(!pdf.share_status().permits(true));
+        let _ = pdf.perform_request(Request::Changed);
+        let _ = pdf.update(Message::Saved(1, Ok(())));
+        assert!(!pdf.share_status().permits(true));
+    }
+
+    pub(in crate::pdf) fn open_test_pdf() -> (tempfile::TempDir, PdfWindow) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.pdf");
+        let bitmap = Bitmap {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        };
+        std::fs::write(
+            &path,
+            prev_pdf::image_page_document(&bitmap, Size::new(200.0, 300.0)).unwrap(),
+        )
+        .unwrap();
+        let (mut pdf, open) = PdfWindow::open(path);
+        let _ = pdf.update(test_output(open));
+        (dir, pdf)
+    }
+
+    pub(in crate::pdf) fn test_viewer(pdf: PdfWindow) -> Box<PdfViewer> {
+        let State::Ready(viewer) = pdf.state else {
+            panic!("expected a ready PDF")
+        };
+        viewer
+    }
+
+    #[test]
+    fn secondary_press_reaches_the_page_menu_with_and_without_an_editor() {
+        use crate::pdf::viewer::editing::{FieldEdit, TextEdit};
+        use iced::advanced::{
+            Layout, Shell, clipboard, layout::Limits, renderer::Headless, widget::Tree,
+        };
+        use iced::{Event, keyboard, mouse};
+        use prev_pdf::annotation::{Annotation, Field, FieldKind, Kind};
+        use prev_pdf::geometry::{Point, Rect};
+        let (_dir, mut pdf) = open_test_pdf();
+        let renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            ui::font::TEXT,
+            iced::Pixels(16.),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let rect = Rect::new(40., 40., 150., 80.);
+        for editor in ["page", "field", "note"] {
+            let viewer = pdf.viewer_mut().unwrap();
+            viewer.edit.field = None;
+            viewer.edit.text = None;
+            let point = if editor == "field" {
+                viewer.edit.field = Some(FieldEdit {
+                    page: 0,
+                    value: "Student grade".into(),
+                    field: Field {
+                        id: 1,
+                        name: "Test".into(),
+                        kind: FieldKind::Text {
+                            multiline: false,
+                            password: false,
+                        },
+                        rect,
+                        value: "Student grade".into(),
+                        on_value: None,
+                        read_only: false,
+                        font_size: 12.0,
+                    },
+                });
+                Point::new(100., 60.)
+            } else if editor == "note" {
+                let mut annotation =
+                    Annotation::new("note", Kind::Note, Rect::new(10., 10., 25., 25.));
+                annotation.contents = "Grade".into();
+                viewer.edit.text = Some(TextEdit {
+                    page: 0,
+                    annotation,
+                    content: iced::widget::text_editor::Content::with_text("Grade"),
+                    runs: vec![],
+                    fresh: false,
+                });
+                Point::new(70., 50.)
+            } else {
+                Point::new(100., 60.)
+            };
+            let viewer = pdf.viewer().unwrap();
+            let (x, y) = viewer.layout.to_document(0, point).unwrap();
+            let cursor =
+                mouse::Cursor::Available(iced::Point::new(x - viewer.view.x, y - viewer.view.y));
+            for (button, mods) in [
+                (mouse::Button::Right, keyboard::Modifiers::empty()),
+                (mouse::Button::Left, keyboard::Modifiers::CTRL),
+            ] {
+                let mut body = pdf.canvas(viewer, None);
+                let mut tree = Tree::new(&body);
+                let size = iced::Size::new(700., 600.);
+                let node =
+                    body.as_widget_mut()
+                        .layout(&mut tree, &renderer, &Limits::new(size, size));
+                let mut messages = vec![];
+                for event in [
+                    Event::Keyboard(keyboard::Event::ModifiersChanged(mods)),
+                    Event::Mouse(mouse::Event::ButtonPressed(button)),
+                ] {
+                    body.as_widget_mut().update(
+                        &mut tree,
+                        &event,
+                        Layout::new(&node),
+                        cursor,
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut messages),
+                        &iced::Rectangle::with_size(size),
+                    );
+                }
+                assert_eq!(
+                    messages
+                        .iter()
+                        .filter(|m| matches!(m, Message::ContextMenu { .. }))
+                        .count(),
+                    1,
+                    "{editor} {button:?}: {messages:?}"
+                );
+                assert!(!messages.iter().any(|m| matches!(
+                    m,
+                    Message::Viewer(PdfMessage::Press { .. } | PdfMessage::Panning(true))
+                        | Message::Edit(_)
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn find_chooses_the_search_so_far() {
+        use iced::advanced::{clipboard, renderer::Headless};
+        use iced::futures::{StreamExt, executor::block_on};
+        use iced::{Event, keyboard, mouse};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let (_dir, mut pdf) = open_test_pdf();
+        let _ = pdf.update(Message::Viewer(PdfMessage::SearchChanged("glucose".into())));
+        let mut renderer = block_on(iced::Renderer::new(
+            ui::font::TEXT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        let task = pdf.shortcut(Action::Find).unwrap();
+        let mut ui = UserInterface::build(
+            pdf.view(),
+            iced::Size::new(1200.0, 700.0),
+            Cache::default(),
+            &mut renderer,
+        );
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = block_on(stream.next()) {
+            if let iced_runtime::Action::Widget(mut operation) = action {
+                ui.operate(&renderer, operation.as_mut());
+                let _ = operation.finish();
+            }
+        }
+        let typed = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character("x".into()),
+            modified_key: Key::Character("x".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        });
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[typed],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Viewer(PdfMessage::SearchChanged(query)) if query == "x"
+            )),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn more_keeps_its_button_width_in_a_narrow_toolbar() {
+        use iced::advanced::{layout::Limits, renderer::Headless, widget::Tree};
+        let (_dir, pdf) = open_test_pdf();
+        let State::Ready(viewer) = &pdf.state else {
+            panic!("expected an open PDF")
+        };
+        let renderer = iced::futures::executor::block_on(iced::Renderer::new(
+            ui::font::TEXT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+        // The narrowest toolbar a window gets: at its smallest, with
+        // floating bars, 16 points of margin and 12 of padding each side.
+        let narrowest = MIN_WINDOW.width - 2.0 * (component::FLOATING_MARGIN + 12.0);
+        for width in [550.0, 500.0, narrowest] {
+            let mut toolbar = pdf.toolbar_at(viewer, width);
+            let mut tree = Tree::new(&toolbar);
+            let layout = toolbar.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(iced::Size::ZERO, iced::Size::new(width, 56.0)),
+            );
+            let more = layout.children()[0].children().last().unwrap();
+            assert!(
+                more.size().width >= component::TOOL_WIDTH,
+                "More measured {} points at {width}",
+                more.size().width
+            );
+        }
+    }
 }

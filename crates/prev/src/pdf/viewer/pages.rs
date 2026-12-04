@@ -312,11 +312,18 @@ impl PdfViewer {
         };
         let count = self.page_count();
         self.selected_pages.retain(|page| *page < count);
-        self.current = self.current.min(self.page_count().saturating_sub(1));
-        if let Some(first) = self.selected_pages.first() {
-            self.current = *first;
+        let previous = new_of.get(&self.current).copied();
+        let page = self
+            .selected_pages
+            .first()
+            .copied()
+            .or(previous)
+            .unwrap_or_else(|| self.current.min(count.saturating_sub(1)));
+        if self.mode != super::ViewMode::Continuous || !self.selected_pages.is_empty() {
+            self.current = page;
         }
-        self.relayout();
+        self.page_cause = super::PageChangeCause::Relaid(previous);
+        self.relayout(page);
         let follow = match follow {
             // Show the pages that moved or turned.
             Some(page) => self.go_to(page, None),
@@ -327,6 +334,11 @@ impl PdfViewer {
                     && let Some(page) = new_of.get(&page)
                 {
                     self.keep_in_view(*page, point);
+                } else if self.mode == super::ViewMode::Continuous && self.selected_pages.is_empty()
+                {
+                    // The anchor was removed. The scroller keeps its offset
+                    // up to the new end without needing a scroll command.
+                    self.view = self.clamped_view(self.view.x, self.view.y);
                 }
                 Task::none()
             }
@@ -339,6 +351,17 @@ impl PdfViewer {
             self.start_search(self.search.query.clone())
         };
         Task::batch([follow, search, self.schedule()])
+    }
+
+    /// Compare history stops with the final counter in the new numbering.
+    pub(super) fn prune_history_after_removal(&mut self) {
+        let here = self.here();
+        for stops in [&mut self.back, &mut self.forward] {
+            stops.dedup();
+            if here.is_some() && stops.last() == here.as_ref() {
+                stops.pop();
+            }
+        }
     }
 
     fn keep_in_view(&mut self, page: usize, point: prev_pdf::geometry::Point) {
@@ -357,7 +380,7 @@ impl PdfViewer {
     /// Moves what is cached for each page to its new number and drops what
     /// no longer shows the page as it is. `slots` holds each new page's
     /// old number; `changed` are old numbers of pages that look different.
-    fn remap(
+    pub(super) fn remap(
         &mut self,
         slots: &[Option<usize>],
         changed: &HashSet<usize>,
@@ -368,6 +391,15 @@ impl PdfViewer {
             if let Some(old) = old {
                 new_of.insert(*old, new);
             }
+        }
+        for stack in [&mut self.back, &mut self.forward] {
+            stack.retain_mut(|(page, _)| {
+                let Some(&new) = new_of.get(page) else {
+                    return false;
+                };
+                *page = new;
+                true
+            });
         }
         let keep = |old: &usize| -> Option<usize> {
             (!changed.contains(old))
@@ -384,6 +416,9 @@ impl PdfViewer {
         moved(&mut self.previews, keep);
         moved(&mut self.texts, keep);
         moved(&mut self.links, keep);
+        // How slow a page is to draw goes with the page.
+        moved(&mut self.tile_costs, |old| new_of.get(old).copied());
+        moved(&mut self.edits_shown, |old| new_of.get(old).copied());
         // Generations carry on for changed pages too, so their tiles never
         // reuse a key.
         moved(&mut self.generations, |old| new_of.get(old).copied());
@@ -405,13 +440,15 @@ impl PdfViewer {
             ticket.cancel();
         }
         self.tiles_in_flight.clear();
+        self.serial_in_flight.clear();
+        self.ahead_in_flight.clear();
         self.displays_requested.clear();
         self.previews_requested.clear();
         self.thumbnails_waiting.clear();
         self.texts_requested.clear();
         self.links_requested.clear();
         self.markup_requested.clear();
-        self.pending_copy = false;
+        self.pending_copy = None;
         self.selection = None;
         self.edit.selected = None;
         self.edit.area = None;
@@ -426,9 +463,6 @@ impl PdfViewer {
             .iter()
             .filter_map(|old| new_of.get(old).copied())
             .collect::<BTreeSet<usize>>();
-        if let Some(current) = new_of.get(&self.current) {
-            self.current = *current;
-        }
         new_of
     }
 }

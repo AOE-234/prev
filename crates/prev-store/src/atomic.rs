@@ -10,6 +10,18 @@ static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// Replaces `path` with `contents` so readers see either the old or the new
 /// file, never a partial one. An existing file keeps its permissions.
 pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_with(path, contents, false)
+}
+
+/// As [`write`], but the new file is read back once it is written and
+/// synced, beside `path`, and must hold `contents` exactly before it
+/// replaces anything; otherwise it is removed and `path` is untouched.
+/// For exports, which may go over a file the reader chose to replace.
+pub fn write_checked(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_with(path, contents, true)
+}
+
+fn write_with(path: &Path, contents: &[u8], check: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -30,6 +42,12 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
             file.set_permissions(permissions)?;
         }
         file.sync_all()?;
+        drop(file);
+        if check && fs::read(&temp_path)? != contents {
+            return Err(io::Error::other(
+                "the new file did not read back as it was written",
+            ));
+        }
         replace(&temp_path, path)?;
         sync_folder(parent)
     })();
@@ -102,6 +120,27 @@ fn temp_sibling(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A checked write replaces the file like any other; when it cannot
+    /// be made, the file there stays as it was and nothing is left beside.
+    #[test]
+    fn checked_writes_replace_or_leave_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.png");
+        write_checked(&path, b"first").unwrap();
+        write_checked(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(write_checked(&path, b"third").is_err());
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"second");
+        }
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "no temp files left behind");
+    }
 
     #[test]
     fn creates_and_replaces() {

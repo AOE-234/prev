@@ -2322,7 +2322,6 @@ dependencies = [
 [[package]]
 name = "iced_graphics"
 version = "0.14.0"
-source = "git+https://github.com/scrambletools/scramble-ui?rev=710393266c16d17f3af468f2f3cd27f5d7c97d9c#710393266c16d17f3af468f2f3cd27f5d7c97d9c"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2427,7 +2426,6 @@ dependencies = [
 [[package]]
 name = "iced_widget"
 version = "0.14.2"
-source = "git+https://github.com/scrambletools/scramble-ui?rev=710393266c16d17f3af468f2f3cd27f5d7c97d9c#710393266c16d17f3af468f2f3cd27f5d7c97d9c"
 dependencies = [
  "iced_highlighter",
  "iced_renderer",
@@ -4304,13 +4302,16 @@ dependencies = [
  "bytes",
  "chrono",
  "clipboard-win",
+ "futures-timer",
  "i18n-embed",
  "i18n-embed-fl",
  "iced",
  "iced_runtime",
  "image",
  "interprocess",
+ "libc",
  "muda",
+ "mupdf",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -4327,12 +4328,15 @@ dependencies = [
  "scramble-ui",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "smithay-clipboard",
  "tempfile",
  "tiff",
  "tiny-skia",
  "tokio",
  "toml 1.1.6+spec-1.1.0",
+ "unicode-normalization",
+ "unicode-segmentation",
  "usvg",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -4385,6 +4389,18 @@ dependencies = [
  "mupdf",
  "roxmltree 0.20.0",
  "tempfile",
+]
+
+[[package]]
+name = "prev-speed"
+version = "2.4.2"
+dependencies = [
+ "iced",
+ "iced_runtime",
+ "image",
+ "prev",
+ "prev-image",
+ "prev-pdf",
 ]
 
 [[package]]
@@ -5327,7 +5343,6 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "scramble-ui"
 version = "0.1.0"
-source = "git+https://github.com/scrambletools/scramble-ui?rev=710393266c16d17f3af468f2f3cd27f5d7c97d9c#710393266c16d17f3af468f2f3cd27f5d7c97d9c"
 dependencies = [
  "ashpd",
  "iced",

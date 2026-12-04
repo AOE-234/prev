@@ -15,9 +15,15 @@ use prev::{omarchy, ui};
 #[derive(Debug, Clone)]
 pub(crate) enum External {
     OpenPaths(Vec<PathBuf>),
+    #[cfg(target_os = "macos")]
+    RecentsCleared,
     /// A menu bar item was chosen.
     #[cfg(target_os = "macos")]
     Menu(prev::shortcuts::Action),
+    /// File > Share chose a service for the front window's file, whose
+    /// edits are to be written first.
+    #[cfg(target_os = "macos")]
+    SaveForShare,
     OmarchyThemeChanged,
     Drag(prev::dnd::DragEvent),
     /// A request on the control channel, for `prev --mcp` and other
@@ -38,6 +44,17 @@ pub(crate) fn post(event: External) {
 }
 
 fn main() -> iced::Result {
+    // A preview helper, started by prev itself to make one recent file's
+    // preview from its standard input: first, before anything else prev
+    // does (the single instance, settings, stores, fonts, the menu).
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if prev::preview_helper::asked(args.next().as_deref()) {
+            let rest: Vec<_> = args.collect();
+            std::process::exit(prev::preview_helper::helper_main(&rest));
+        }
+    }
     #[cfg(windows)]
     attach_console();
     // The input language Windows keeps for this thread, where iced runs.
@@ -119,6 +136,15 @@ fn main() -> iced::Result {
         Err(error) => eprintln!("prev: running without single instance: {error}"),
     }
 
+    // The system's font list, read on a thread of its own while the rest
+    // starts up rather than during the first window's first layout. The
+    // interface waits for it there only if it is not ready yet.
+    let _ = std::thread::Builder::new()
+        .name("prev-fonts".into())
+        .spawn(|| {
+            let _ = iced::advanced::graphics::text::font_system();
+        });
+
     // Files Finder and the Dock hand the app, which macOS sends to the
     // running prev instead of starting another.
     #[cfg(target_os = "macos")]
@@ -129,6 +155,11 @@ fn main() -> iced::Result {
         });
         let menu = sender.clone();
         prev::menu_macos::set_handler(move |action| send(&menu, External::Menu(action)));
+        prev::share_macos::set_save_handler(|| post(External::SaveForShare));
+        prev::recents_macos::set_handler(|event| match event {
+            prev::recents_macos::Event::Open(path) => post(External::OpenPaths(vec![path])),
+            prev::recents_macos::Event::Cleared => post(External::RecentsCleared),
+        });
     }
 
     let omarchy_dir = omarchy::current_theme_dir();

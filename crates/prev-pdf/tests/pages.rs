@@ -258,6 +258,9 @@ fn copied_pages_keep_annotations_and_form_fields() {
     )))
     .unwrap();
     let states: Vec<bool> = edited
+        .snapshot
+        .unwrap()
+        .markup
         .fields
         .iter()
         .filter(|field| field.kind == FieldKind::Radio)
@@ -838,4 +841,170 @@ fn chosen_pages_repeat_for_copies() {
         (0..4).map(red).collect::<Vec<_>>(),
         [false, true, false, true]
     );
+}
+
+/// A two-page worksheet with an answer layer hidden on page 1, and on
+/// page 2 a secret, a bookmark to it and a form field holding an answer.
+fn layered_worksheet() -> Vec<u8> {
+    common::assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /BaseState /ON \
+/OFF [7 0 R] >> >> /Outlines 9 0 R /AcroForm << /Fields [11 0 R] >> >>"
+            .to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Resources << /Font << /F1 8 0 R \
+>> /Properties << /Key 7 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Resources << /Font << /F1 8 0 R \
+>> >> /Contents 6 0 R /Annots [11 0 R] >>"
+            .to_vec(),
+        common::stream_object(
+            "",
+            b"BT /F1 16 Tf 12 160 Td (Page one) Tj ET\n/OC /Key BDC 1 0 0 rg 20 20 90 60 re f EMC",
+        ),
+        common::stream_object("", b"BT /F1 16 Tf 12 160 Td (SECRET PAGE TWO) Tj ET"),
+        b"<< /Type /OCG /Name (Answer key) >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Outlines /First 10 0 R /Last 10 0 R /Count 1 >>".to_vec(),
+        b"<< /Title (Two) /Parent 9 0 R /Dest [4 0 R /Fit] >>".to_vec(),
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (answer) /V (ANSWER TWO) \
+/Rect [10 10 100 30] /P 4 0 R >>"
+            .to_vec(),
+    ])
+}
+
+/// Red pixels on `page` of the PDF `bytes`, drawn 240 by 200.
+fn red_on(bytes: &[u8], page: usize) -> usize {
+    let document = MupdfEngine.open_bytes(bytes).unwrap();
+    document
+        .display(page)
+        .unwrap()
+        .render(
+            1.0,
+            prev_pdf::geometry::PixelRect {
+                x: 0,
+                y: 0,
+                width: 240,
+                height: 200,
+            },
+        )
+        .unwrap()
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 64)
+        .count()
+}
+
+/// Every object in the PDF `bytes`, streams read out, as text.
+fn every_object(bytes: &[u8]) -> String {
+    let document = mupdf::pdf::PdfDocument::from_bytes(bytes).unwrap();
+    let mut all = String::new();
+    for number in 1..document.xref_len().unwrap() as i32 {
+        let Ok(object) = document.new_indirect(number, 0) else {
+            continue;
+        };
+        all.push_str(
+            &object
+                .resolve()
+                .ok()
+                .flatten()
+                .map(|o| o.to_string())
+                .unwrap_or_default(),
+        );
+        if object.is_stream().unwrap_or(false) {
+            all.push_str(&String::from_utf8_lossy(
+                &object.read_stream().unwrap_or_default(),
+            ));
+        }
+        all.push('\n');
+    }
+    all
+}
+
+/// Pages picked from a document with layers, in any order and as often
+/// as asked (a printout's pages and copies, an export of some pages),
+/// keep a hidden layer hidden, and carry nothing of the pages left out,
+/// even what a bookmark or form field there pointed to.
+#[test]
+fn picked_pages_of_a_layered_document_keep_layers_and_leave_the_rest_out() {
+    let original = layered_worksheet();
+    assert_eq!(red_on(&original, 0), 0);
+    for pages in [&[0][..], &[0, 0], &[1, 0, 0]] {
+        let picked = prev_pdf::select_pages(&original, pages).unwrap();
+        let document = MupdfEngine.open_bytes(&picked).unwrap();
+        assert_eq!(document.page_count().unwrap(), pages.len());
+        for (at, &from) in pages.iter().enumerate() {
+            if from == 0 {
+                assert_eq!(red_on(&picked, at), 0, "the answer showed for {pages:?}");
+                let display = document.display(at).unwrap();
+                assert!(!display.search("Page one").unwrap().is_empty());
+            }
+        }
+        let inside = every_object(&picked);
+        if !pages.contains(&1) {
+            assert!(!inside.contains("SECRET PAGE TWO"), "{pages:?}: {inside}");
+            assert!(!inside.contains("ANSWER TWO"), "{pages:?}: {inside}");
+        }
+    }
+}
+
+/// What is printed after a page is taken out in the window: only the
+/// pages left, the hidden layer still hidden, and nothing of the page
+/// taken out, not even its form field's answer or its bookmark.
+#[test]
+fn a_print_copy_leaves_out_a_page_taken_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _, _) = open(&dir, &layered_worksheet());
+    flatten(block_on(handle.pages(PageEdit::Remove(vec![1])))).unwrap();
+    let printed = flatten(block_on(handle.print_copy())).unwrap();
+    let document = MupdfEngine.open_bytes(&printed).unwrap();
+    assert_eq!(document.page_count().unwrap(), 1);
+    assert_eq!(red_on(&printed, 0), 0, "the answer showed");
+    let inside = every_object(&printed);
+    assert!(!inside.contains("SECRET PAGE TWO"), "{inside}");
+    assert!(!inside.contains("ANSWER TWO"), "{inside}");
+}
+
+/// A grade, then a whole export before the autosave, then a save: the
+/// copy and the original both hold the grade (review of 103a162, finding
+/// 1; the reviewer's test as written).
+#[test]
+fn exporting_before_autosave_preserves_the_edit_in_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _, path) = open(&dir, &common::navigation_fixture());
+    let mut note = Annotation::new(new_id(), Kind::Note, Rect::new(10.0, 10.0, 35.0, 35.0));
+    note.contents = "Grade B".into();
+    flatten(block_on(handle.edit(0, Edit::Add(note, None)))).unwrap();
+    let copy = dir.path().join("exported.pdf");
+    let target = copy.clone();
+    flatten(block_on(handle.export(
+        ExportOptions::default(),
+        Box::new(move |bytes| std::fs::write(target, bytes).map_err(|e| e.to_string())),
+    )))
+    .unwrap();
+    for file in [&copy, &path] {
+        if file == &path {
+            let target = path.clone();
+            let before = std::fs::read(&path).unwrap();
+            flatten(block_on(handle.save(Box::new(move |bytes| {
+                eprintln!(
+                    "Original-file writer called, input length {}, output length {}, identical {}",
+                    before.len(),
+                    bytes.len(),
+                    before == bytes
+                );
+                std::fs::write(target, bytes).map_err(|e| e.to_string())
+            }))))
+            .unwrap();
+        }
+        let doc = MupdfEngine.open(file).unwrap();
+        assert!(
+            doc.annotations(0)
+                .unwrap()
+                .iter()
+                .any(|note| note.contents == "Grade B"),
+            "missing grade in {file:?}"
+        );
+    }
 }

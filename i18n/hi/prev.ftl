@@ -398,6 +398,12 @@ pages-export-stopped = एक्सपोर्ट करना रुक गय
 # Under the app name in a window with no file open.
 app-start-hint = कोई PDF, छवि, SVG या Markdown फ़ाइल खोलें या यहाँ छोड़ें।
 app-start-open = खोलें…
+app-start-recent = हाल के
+app-start-show-all = सभी दिखाएँ
+app-start-recent-files = हाल की फ़ाइलें
+app-start-search = हाल की फ़ाइलें खोजें
+app-start-no-matches = कोई मिलान नहीं
+app-changed-while-opening = खुलते समय यह फ़ाइल बदल गई, इसलिए हो सकता है यह वह फ़ाइल न हो जो इसके पूर्वावलोकन में दिखी थी।
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (डेवलपमेंट)
 # $kind is one of the app-kind- names below.
@@ -524,6 +530,8 @@ settings-auto-hide-note = टूलबार दस्तावेज़ के 
 settings-animations = एनिमेशन
 settings-animations-note = खिसकते बार और पैनल, बढ़ते डायलॉग और उछलते बटन।
 settings-animations-reduced = जब सिस्टम कम गति माँगता है, तब बंद रहता है।
+settings-recent-previews = हाल की फ़ाइलों के पूर्वावलोकन दिखाएँ
+settings-recent-previews-note = प्रारंभ विंडो में हर हाल की PDF या छवि का एक छोटा चित्र, जिसे एक अलग, सीमित सहायक बनाता है। बंद होने पर, पंक्तियाँ अपने प्रकार की टाइल दिखाती हैं और कोई हाल की फ़ाइल नहीं पढ़ी जाती।
 settings-corner-radius = कोने की त्रिज्या
 settings-corner-radius-note = डायलॉग और तैरते टूलबार के लिए।
 # $radius is a whole number of pixels.
@@ -835,8 +843,11 @@ menu-show-all = सभी दिखाएँ
 menu-quit = prev बंद करें
 menu-file = फ़ाइल
 menu-open = खोलें…
+menu-open-recent = हालिया खोलें
+menu-clear-recent = मेन्यू साफ़ करें
 menu-close = विंडो बंद करें
 menu-export = एक्सपोर्ट करें…
+menu-share = शेयर करें
 menu-print = प्रिंट करें…
 menu-edit = संपादित करें
 menu-undo = पूर्ववत करें
@@ -1008,3 +1019,6 @@ assistant-problem-unreachable = prev { $provider } तक नहीं पहु
 assistant-problem-refused = { $model } ने जवाब देने से मना कर दिया।
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } ने जवाब नहीं दिया: { $message }
+
+pdf-look-up = “{ $text }” का अर्थ देखें
+pdf-open-link = लिंक खोलें

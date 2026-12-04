@@ -390,6 +390,12 @@ pages-export-stopped = la exportación se ha detenido
 # Under the app name in a window with no file open.
 app-start-hint = Abre o suelta un archivo PDF, de imagen, SVG o Markdown.
 app-start-open = Abrir…
+app-start-recent = Recientes
+app-start-show-all = Mostrar todo
+app-start-recent-files = Archivos recientes
+app-start-search = Buscar en archivos recientes
+app-start-no-matches = Sin coincidencias
+app-changed-while-opening = Este archivo cambió mientras se abría, así que puede que no sea el archivo que mostraba su vista previa.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (desarrollo)
 # $kind is one of the app-kind- names below.
@@ -516,6 +522,8 @@ settings-auto-hide-note = La barra de herramientas flota sobre el documento y se
 settings-animations = Animaciones
 settings-animations-note = Barras y paneles que se deslizan, diálogos que crecen y botones con rebote.
 settings-animations-reduced = Desactivadas mientras el sistema pida reducir el movimiento.
+settings-recent-previews = Mostrar vistas previas de archivos recientes
+settings-recent-previews-note = Una imagen pequeña de cada PDF o imagen reciente en la ventana de inicio, creada por un ayudante aparte y restringido. Desactivado, las filas muestran el icono de su tipo y no se lee ningún archivo reciente.
 settings-corner-radius = Radio de las esquinas
 settings-corner-radius-note = Para los diálogos y la barra de herramientas flotante.
 # $radius is a whole number of pixels.
@@ -827,8 +835,11 @@ menu-show-all = Mostrar todo
 menu-quit = Salir de prev
 menu-file = Archivo
 menu-open = Abrir…
+menu-open-recent = Abrir recientes
+menu-clear-recent = Vaciar menú
 menu-close = Cerrar ventana
 menu-export = Exportar…
+menu-share = Compartir
 menu-print = Imprimir…
 menu-edit = Edición
 menu-undo = Deshacer
@@ -1001,3 +1012,6 @@ assistant-problem-unreachable = prev no ha podido conectar con { $provider }. Co
 assistant-problem-refused = { $model } ha declinado responder.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } no ha respondido: { $message }
+
+pdf-look-up = Consultar «{ $text }»
+pdf-open-link = Abrir enlace

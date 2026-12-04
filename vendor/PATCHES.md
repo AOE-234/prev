@@ -51,12 +51,16 @@ release).
 patch to that version, or drop the vendored copy if upstream has an
 equivalent drag API.
 
-## iced_graphics and iced_widget
+## scramble-ui, iced_graphics and iced_widget
 
-Patched for right to left text input and pick lists; the copies now live
-in [scramble-ui](https://github.com/scrambletools/scramble-ui), with their
-notes in its `vendor/PATCHES.md`. The root `Cargo.toml` patches both from
-the same scramble-ui commit prev depends on, so they move together.
+The personal build includes [scramble-ui](https://github.com/scrambletools/scramble-ui)
+from upstream revision `710393266c16d17f3af468f2f3cd27f5d7c97d9c`, with
+warm-theme changes in `src/button.rs`, `src/scheme.rs` and `src/style.rs`.
+The copy in `scramble-ui/` retains its MIT and Apache-2.0 license texts
+and font notices. The MIT-licensed iced copies there retain their
+upstream right-to-left input and pick-list patches, documented in
+[scramble-ui/vendor/PATCHES.md](scramble-ui/vendor/PATCHES.md). The root
+manifest uses those copies and prev's existing winit copy.
 
 ## winit 0.30.13
 
@@ -117,11 +121,36 @@ keeps to itself:
   winit ignored appearance changes of such windows, so a switch between
   light and dark in System Settings never reached an app following the
   system.
+- `src/platform_impl/macos/view.rs`: precise scrolls (touchpads, and
+  the many mice macOS reports the same way) are sent in points, as macOS
+  gives them, not device pixels. iced takes pixel deltas as points, so
+  on a Retina display the view scrolled twice as far as the fingers
+  moved; Preview's moves with them.
+- `src/platform_impl/macos/view.rs`: a trackpad pinch is also sent as
+  a Command-scroll: Command alone down, a scroll by pixels, then the keys
+  held before. iced has no pinch event and drops winit's `PinchGesture`,
+  and prev zooms with Command-scroll about the pointer. The scroll is
+  sized so the view grows by `1 + magnification` each time, as in
+  Preview, given prev's 1.1 per 3 points. It is sent only while prev
+  says, through `src/platform/pinch.rs` (new), that the pointer is over
+  a page or an image, so a pinch leaves lists and sliders alone.
 - `src/window.rs`: `set_cursor` shows the standard arrow for
-  `CursorIcon::Pointer`, `CursorIcon::Grab` and `CursorIcon::Grabbing`.
-  prev uses no hand cursors, and iced's own widgets, such as buttons,
-  checkboxes, menus and sliders, ask for them; this one place catches
-  them all, on every system.
+  `CursorIcon::Pointer`. prev shows no pointing hand on controls, and
+  iced's own widgets, such as buttons, checkboxes and menus, ask for
+  it; this one place catches them all, on every system. The open and closed hands,
+  `CursorIcon::Grab` and `CursorIcon::Grabbing`, show as they are: the
+  page and image canvases ask for them where a drag pans, and iced's
+  sliders while they are hovered and dragged. `CursorIcon::Alias`,
+  which no widget uses, shows the pointing hand: the page canvas asks
+  for it over links, as Preview shows the hand there, and Markdown
+  windows ask for it in place of the `Pointer` their links ask for
+  (`crates/prev/src/markdown/links.rs`). The rule is the function
+  `shown_cursor`, with tests beside it.
+- `src/platform_impl/macos/view.rs`: when a click on a trackpad presses
+  through to a force click, the place is noted in
+  `src/platform/force_click.rs` (new) and a cursor move is sent, on
+  which prev takes it, for Look Up and the peek at where a link goes.
+  iced drops winit's pressure events.
 
 The full diff is `winit.patch` (`diff -ruN` of `src/` and `Cargo.toml`
 against the crates.io release).

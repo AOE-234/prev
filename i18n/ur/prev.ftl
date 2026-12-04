@@ -326,6 +326,12 @@ pages-export-stopped = برآمد کرنا رک گیا
 
 app-start-hint = کوئی PDF، تصویر، SVG یا Markdown فائل کھولیں یا یہاں ڈراپ کریں۔
 app-start-open = کھولیں…
+app-start-recent = حالیہ
+app-start-show-all = سب دکھائیں
+app-start-recent-files = حالیہ فائلیں
+app-start-search = حالیہ فائلیں تلاش کریں
+app-start-no-matches = کوئی مماثلت نہیں
+app-changed-while-opening = یہ فائل کھلتے وقت بدل گئی، اس لیے ہو سکتا ہے یہ وہ فائل نہ ہو جو اس کے پیش منظر میں دکھائی گئی تھی۔
 app-title-dev = { $title } (ڈیولپمنٹ)
 app-viewer-missing = { $kind }: یہ ویوئر ابھی تیار نہیں ہوا۔
 app-cannot-open = prev اس قسم کی فائل نہیں کھول سکتا۔
@@ -434,6 +440,8 @@ settings-auto-hide-note = ٹول بار دستاویز کے اوپر تیرتا 
 settings-animations = اینیمیشنز
 settings-animations-note = کھسکتی بارز اور پینلز، پھیلتے ڈائیلاگز اور لچکدار بٹن۔
 settings-animations-reduced = جب سسٹم کم حرکت کا تقاضا کرے تو بند رہتی ہیں۔
+settings-recent-previews = حالیہ فائلوں کے پیش منظر دکھائیں
+settings-recent-previews-note = آغاز کی ونڈو میں ہر حالیہ PDF یا تصویر کی ایک چھوٹی تصویر، جو ایک الگ، محدود مددگار بناتا ہے۔ بند ہونے پر قطاریں اپنی قسم کا ٹائل دکھاتی ہیں اور کوئی حالیہ فائل نہیں پڑھی جاتی۔
 settings-corner-radius = کونوں کی گولائی
 settings-corner-radius-note = ڈائیلاگز اور تیرتے ٹول بار کے لیے۔
 settings-corner-radius-value = { $radius } پکسل
@@ -691,6 +699,7 @@ menu-file = فائل
 menu-open = کھولیں…
 menu-close = ونڈو بند کریں
 menu-export = برآمد کریں…
+menu-share = شیئر کریں
 menu-print = پرنٹ کریں…
 menu-edit = ترمیم
 menu-undo = کالعدم کریں
@@ -862,3 +871,6 @@ assistant-problem-unreachable = prev، { $provider } تک نہیں پہنچ سک
 assistant-problem-refused = { $model } نے جواب دینے سے انکار کر دیا۔
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } نے جواب نہیں دیا: { $message }
+
+pdf-look-up = ”{ $text }“ کا مطلب دیکھیں
+pdf-open-link = لنک کھولیں

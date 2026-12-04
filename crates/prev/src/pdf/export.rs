@@ -150,7 +150,7 @@ fn write_tiff(target: &Path, pages: &[Arc<dyn PageDisplay>], dpi: f32) -> Result
             image.write_data(&rgb(&bitmap)).map_err(error)?;
         }
     }
-    prev_store::atomic::write(target, bytes.get_ref()).map_err(|error| error.to_string())
+    prev_store::atomic::write_checked(target, bytes.get_ref()).map_err(|error| error.to_string())
 }
 
 /// Renders `pages` at `dpi` and writes them to `target`: one TIFF, or a
@@ -178,7 +178,7 @@ pub fn write_images(
         let bytes = encode::encode(&frame, format.save_format(quality))
             .map_err(|error| error.describe())?;
         let path = page_path(target, index, pages.len());
-        prev_store::atomic::write(&path, &bytes).map_err(|error| error.to_string())?;
+        prev_store::atomic::write_checked(&path, &bytes).map_err(|error| error.to_string())?;
         written.push(path);
     }
     Ok(written)

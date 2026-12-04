@@ -347,10 +347,128 @@ fn removals_undo_after_a_save() {
     let restored = flatten(block_on(handle.edit(0, Edit::Restore(removed)))).unwrap();
     assert!(
         restored
+            .snapshot
+            .unwrap()
+            .markup
             .annotations
             .iter()
             .any(|annotation| annotation.id == note.id && annotation.contents == "keep")
     );
     save(&handle);
     assert_xref_chain_intact(&std::fs::read(&path).unwrap());
+}
+
+/// A job raised while waiting runs before others that were ahead of it; one
+/// already done cannot be raised.
+#[test]
+fn a_waiting_job_can_be_raised() {
+    let pool = RenderPool::new(1);
+    let gate: Gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let rendered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let page = |name| {
+        Arc::new(GatedPage {
+            name,
+            gate: Arc::clone(&gate),
+            rendered: Arc::clone(&rendered),
+        })
+    };
+    let area = PixelRect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+
+    let blocker = pool.render(page("blocker"), 1.0, area, 0, Ticket::new());
+    while !pool.is_idle_queue() {
+        std::thread::yield_now();
+    }
+    let ahead = Ticket::new();
+    let in_view = pool.render(page("in view"), 1.0, area, 16, Ticket::new());
+    let later = pool.render(page("ahead"), 1.0, area, 64, ahead.clone());
+    let other = pool.render(page("other ahead"), 1.0, area, 64, Ticket::new());
+    assert!(pool.raise(&ahead, 8));
+    // Raising never lowers.
+    assert!(pool.raise(&ahead, 100));
+    assert!(!pool.raise(&Ticket::new(), 0));
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    for receiver in [blocker, in_view, later, other] {
+        block_on(receiver).unwrap().unwrap();
+    }
+    assert_eq!(
+        *rendered.lock().unwrap(),
+        vec!["blocker", "ahead", "in view", "other ahead"]
+    );
+    assert!(!pool.raise(&ahead, 0), "already done");
+}
+
+/// MuPDF, except that no bytes it is given ever open, as if what a save
+/// or an export made were damaged.
+struct NothingReadsBack;
+
+impl Engine for NothingReadsBack {
+    fn open(
+        &self,
+        path: &std::path::Path,
+    ) -> prev_pdf::engine::Result<Box<dyn prev_pdf::engine::Document>> {
+        MupdfEngine.open(path)
+    }
+
+    fn open_bytes(
+        &self,
+        _: &[u8],
+    ) -> prev_pdf::engine::Result<Box<dyn prev_pdf::engine::Document>> {
+        Err(prev_pdf::engine::Error::Open("damaged".into()))
+    }
+}
+
+/// A save or an export whose result does not open is never handed to be
+/// written: the file stays as it was, the export's destination is never
+/// touched, and no later save of that document is written either.
+#[test]
+fn what_does_not_open_is_never_written() {
+    use prev_pdf::annotation::{Annotation, Kind, new_id};
+    use prev_pdf::engine::{Error, ExportOptions, WriteStop};
+    use prev_pdf::geometry::Rect;
+    use prev_pdf::worker::Edit;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir, &common::navigation_fixture());
+    let before = std::fs::read(&path).unwrap();
+    let (handle, opened) = DocumentHandle::open(Arc::new(NothingReadsBack), path.clone());
+    assert!(matches!(
+        flatten(block_on(opened)).unwrap(),
+        Opened::Ready(_)
+    ));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writer = |writes: &Arc<AtomicUsize>| -> prev_pdf::worker::Writer {
+        let writes = writes.clone();
+        Box::new(move |_: &[u8]| {
+            writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    let note = Annotation::new(new_id(), Kind::Square, Rect::new(10.0, 10.0, 50.0, 50.0));
+    flatten(block_on(handle.edit(0, Edit::Add(note, None)))).unwrap();
+    let saved = flatten(block_on(handle.save(writer(&writes))));
+    assert!(matches!(saved, Err(Error::SavedUnreadable)), "{saved:?}");
+    let again = flatten(block_on(handle.save(writer(&writes))));
+    assert!(
+        matches!(again, Err(Error::WritesStopped(WriteStop::Failed))),
+        "{again:?}"
+    );
+    for pages in [None, Some(vec![0])] {
+        let options = ExportOptions {
+            pages,
+            ..Default::default()
+        };
+        let exported = flatten(block_on(handle.export(options, writer(&writes))));
+        assert!(
+            exported.is_err(),
+            "an export that does not open was written"
+        );
+    }
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }

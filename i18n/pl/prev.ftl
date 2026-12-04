@@ -408,6 +408,12 @@ pages-export-stopped = eksportowanie przerwane
 # Under the app name in a window with no file open.
 app-start-hint = Otwórz lub upuść tutaj dokument PDF, obraz, rysunek SVG albo plik Markdown.
 app-start-open = Otwórz…
+app-start-recent = Ostatnie
+app-start-show-all = Pokaż wszystkie
+app-start-recent-files = Ostatnie pliki
+app-start-search = Szukaj w ostatnich plikach
+app-start-no-matches = Brak wyników
+app-changed-while-opening = Ten plik zmienił się podczas otwierania, więc może nie być plikiem pokazanym w podglądzie.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (wersja deweloperska)
 # $kind is one of the app-kind- names below.
@@ -539,6 +545,8 @@ settings-auto-hide-note = Pasek narzędzi unosi się nad dokumentem i chowa się
 settings-animations = Animacje
 settings-animations-note = Wysuwane paski i panele, rozwijane okna dialogowe i sprężyste przyciski.
 settings-animations-reduced = Wyłączone, gdy system prosi o ograniczenie ruchu.
+settings-recent-previews = Pokazuj podglądy ostatnich plików
+settings-recent-previews-note = Mały obraz każdego ostatniego pliku PDF lub obrazu w oknie startowym, tworzony przez osobny, zablokowany proces pomocniczy. Po wyłączeniu wiersze pokazują kafelek swojego typu i żaden ostatni plik nie jest odczytywany.
 settings-corner-radius = Promień narożników
 settings-corner-radius-note = Dla okien dialogowych i pływającego paska narzędzi.
 # $radius is a whole number of pixels.
@@ -852,8 +860,11 @@ menu-show-all = Pokaż wszystko
 menu-quit = Zakończ prev
 menu-file = Plik
 menu-open = Otwórz…
+menu-open-recent = Otwórz ostatnie
+menu-clear-recent = Wyczyść menu
 menu-close = Zamknij okno
 menu-export = Eksportuj…
+menu-share = Udostępnij
 menu-print = Drukuj…
 menu-edit = Edycja
 menu-undo = Cofnij
@@ -1025,3 +1036,6 @@ assistant-problem-unreachable = prev nie może połączyć się z dostawcą { $p
 assistant-problem-refused = Model { $model } odmówił odpowiedzi.
 # $message is what the provider said, untranslated.
 assistant-problem-other = Model { $model } nie odpowiedział: { $message }
+
+pdf-look-up = Sprawdź „{ $text }” w słowniku
+pdf-open-link = Otwórz łącze

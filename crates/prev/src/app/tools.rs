@@ -656,7 +656,7 @@ impl Prev {
             .iter()
             .map(|(id, window)| {
                 let (kind, file) = match &window.content {
-                    Content::Start => ("start", None),
+                    Content::Start(_) => ("start", None),
                     Content::Document(super::Document {
                         images: Some(images),
                         ..

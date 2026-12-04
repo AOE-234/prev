@@ -53,6 +53,10 @@ impl ImageWindow {
                     .into_iter()
                     .map(|path| prev_store::paths::canonical(&path))
                     .partition(|path| image_source(path).is_some());
+                #[cfg(target_os = "macos")]
+                for image in &images {
+                    crate::recents_macos::note(image);
+                }
                 (self.add_images(images), others)
             }
             Dropped::Pages(_) => {
@@ -192,6 +196,10 @@ impl Item {
             markup: None,
             markup_starting: false,
             on_open: None,
+            early: None,
+            early_tried: false,
+            thumbnail_early: false,
+            load: 0,
         }
     }
 }

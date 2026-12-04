@@ -426,6 +426,12 @@ pages-export-stopped = توقف التصدير
 # Under the app name in a window with no file open.
 app-start-hint = افتح ملف PDF أو صورة أو SVG أو Markdown، أو أفلته هنا.
 app-start-open = فتح…
+app-start-recent = الأخيرة
+app-start-show-all = عرض الكل
+app-start-recent-files = الملفات الأخيرة
+app-start-search = البحث في الملفات الأخيرة
+app-start-no-matches = لا توجد نتائج
+app-changed-while-opening = تغيّر هذا الملف أثناء فتحه، لذا قد لا يكون الملف الذي عرضته معاينته.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (إصدار التطوير)
 # $kind is one of the app-kind- names below.
@@ -552,6 +558,8 @@ settings-auto-hide-note = يطفو شريط الأدوات فوق المستند
 settings-animations = الحركات
 settings-animations-note = أشرطة ولوحات منزلقة، ومربعات حوار تتسع، وأزرار نابضة.
 settings-animations-reduced = متوقفة عندما يطلب النظام تقليل الحركة.
+settings-recent-previews = عرض معاينات الملفات الأخيرة
+settings-recent-previews-note = صورة صغيرة لكل ملف PDF أو صورة حديثة في نافذة البدء، يصنعها مساعد منفصل ومقيَّد. عند الإيقاف، تعرض الصفوف مربع نوعها ولا يُقرأ أي ملف حديث.
 settings-corner-radius = نصف قطر الزوايا
 settings-corner-radius-note = لمربعات الحوار وشريط الأدوات العائم.
 # $radius is a whole number of pixels.
@@ -867,8 +875,11 @@ menu-show-all = إظهار الكل
 menu-quit = إنهاء prev
 menu-file = ملف
 menu-open = فتح…
+menu-open-recent = فتح العناصر الأخيرة
+menu-clear-recent = مسح القائمة
 menu-close = إغلاق النافذة
 menu-export = تصدير…
+menu-share = مشاركة
 menu-print = طباعة…
 menu-edit = تحرير
 menu-undo = تراجع
@@ -1040,3 +1051,6 @@ assistant-problem-unreachable = تعذّر على prev الوصول إلى { $pr
 assistant-problem-refused = رفض { $model } الإجابة.
 # $message is what the provider said, untranslated.
 assistant-problem-other = لم يُجب { $model }: { $message }
+
+pdf-look-up = البحث عن «{ $text }»
+pdf-open-link = فتح الرابط

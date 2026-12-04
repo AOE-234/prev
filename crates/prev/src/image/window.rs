@@ -40,6 +40,7 @@ use crate::ui::resize::{self, Drag, Width};
 use crate::ui::{self, Icon, Type, icon, style};
 
 mod dnd;
+mod early;
 mod markup;
 
 const THUMBNAIL_SIZE: u32 = 480;
@@ -150,6 +151,8 @@ pub struct LoadedImage {
     full: Option<Bytes>,
     svg: Option<Svg>,
     thumbnail: Handle,
+    /// A downscaled copy made from `full` with the decode, and its level.
+    reduced: Option<(u32, Handle)>,
 }
 
 enum ItemState {
@@ -183,6 +186,12 @@ struct Shown {
     edited: Option<Arc<Frame>>,
     /// Generation of the edits in `edited`.
     kept_generation: u64,
+    /// A downscaled copy made from the decode's own pixels with it, and
+    /// its level, shown until that level is on the GPU.
+    reduced: Option<(u32, Handle)>,
+    /// Generation of the edits a full-size render was started for and
+    /// has not come back from.
+    full_rendering: Option<u64>,
 }
 
 impl Shown {
@@ -201,8 +210,10 @@ impl Shown {
             shown_generation: 0,
             edited: None,
             kept_generation: 0,
+            full_rendering: None,
             frame_allocations: HashMap::new(),
             frames_pending: HashSet::new(),
+            reduced: None,
         }
     }
 
@@ -223,6 +234,36 @@ impl Shown {
             delay: Duration::ZERO,
         }))
     }
+
+    /// The image with every edit made so far, for export and print: the
+    /// full-size image drawn for the latest edit or, while that is still
+    /// being drawn, a job that draws it from the edits.
+    fn latest_frame(&self) -> Option<LatestFrame> {
+        if let Some(editor) = self
+            .editor
+            .as_ref()
+            .filter(|editor| editor.generation != self.kept_generation)
+        {
+            return Some(LatestFrame::Draw(Box::new(editor.render_full())));
+        }
+        self.current_frame().map(LatestFrame::Drawn)
+    }
+}
+
+/// An image for export or print: drawn already, or drawn when needed.
+enum LatestFrame {
+    Drawn(Arc<Frame>),
+    Draw(Box<dyn FnOnce() -> Frame + Send>),
+}
+
+impl LatestFrame {
+    /// The image, drawn now if need be; off the interface's thread.
+    fn draw(self) -> Arc<Frame> {
+        match self {
+            LatestFrame::Drawn(frame) => frame,
+            LatestFrame::Draw(job) => Arc::new(job()),
+        }
+    }
 }
 
 struct Item {
@@ -236,6 +277,21 @@ struct Item {
     markup_starting: bool,
     /// What to do once the markup opens.
     on_open: Option<dnd::OnOpen>,
+    /// The Mac photo engine's copy, shown while the image decodes.
+    early: Option<early::Early>,
+    /// The photo engine was asked for this image's thumbnail.
+    early_tried: bool,
+    /// The thumbnail is the photo engine's, not yet prev's own.
+    thumbnail_early: bool,
+    /// The latest load of this image; results of older ones are dropped.
+    load: u64,
+}
+
+/// A number for a new load of an image, never used before.
+fn next_load() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LOADS: AtomicU64 = AtomicU64::new(1);
+    LOADS.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Markup over an image: the PDF tools on a page made of it. Markup lives
@@ -314,9 +370,14 @@ pub enum Message {
     /// A message from the app's panel in this window's side, which the
     /// app takes back.
     Side(crate::ui::Outside),
-    Loaded(usize, Result<LoadedImage, String>),
-    LevelReady(usize, u32, Option<Handle>),
-    LevelAllocated(usize, u32, Option<Allocation>),
+    /// An image decoded, for its load (see [`next_load`]).
+    Loaded(usize, u64, Result<LoadedImage, String>),
+    /// The Mac photo engine's copy of an image, for its load: its
+    /// thumbnail alone, or a screen-sized copy to show while it decodes.
+    Early(usize, u64, bool, Option<early::EarlyImage>),
+    /// A downscaled copy, for its load and edit generation, and its level.
+    LevelReady(usize, u64, u64, u32, Option<Handle>),
+    LevelAllocated(usize, u64, u64, u32, Option<Allocation>),
     SvgRendered(usize, f32, Option<Handle>),
     SvgAllocated(usize, f32, Option<Allocation>),
     Canvas(CanvasEvent),
@@ -385,6 +446,8 @@ pub enum Message {
     Markup(usize, pdf_window::Message),
     MarkupExported(usize, u64, Result<PathBuf, String>),
     Close(CloseChoice),
+    /// The answer to closing with edits prev could not write.
+    Unsaved(pdf_window::UnsavedChoice),
     SidebarPressed(usize),
     SidebarMoved(iced::Point),
     SidebarReleased,
@@ -460,6 +523,19 @@ pub struct ImageWindow {
     close_prompt: bool,
     /// The window should close; the app does it.
     closing: bool,
+    /// Pixel saves under way: the image and the edits' generation.
+    saves_running: Vec<(usize, u64)>,
+    /// Metadata writes under way.
+    metadata_running: usize,
+    /// The last pixel save failed, and none has succeeded since.
+    save_failed: bool,
+    /// The window is closing or prev quitting: edits are written as soon
+    /// as their full-size image is drawn, without the autosave's wait.
+    flushing: bool,
+    /// Asking whether to close without the edits prev could not write.
+    unsaved_prompt: bool,
+    /// The reader chose to close without them.
+    discarded: bool,
     /// A press on a sidebar image, which may drag it out.
     sidebar_press: Option<dnd::SidebarPress>,
     /// A drag started since the app last asked.
@@ -500,38 +576,49 @@ fn load(path: &Path, source: Source) -> Result<LoadedImage, String> {
                 full: None,
                 thumbnail: rgba_handle(thumbnail.width, thumbnail.height, thumbnail.pixels.into()),
                 svg: Some(svg),
+                reduced: None,
             })
         }
         Source::Raster(format) => {
             let decoded = decode_file(path, format).map_err(|error| error.describe())?;
-            let (width, height) = (decoded.width(), decoded.height());
-            let thumbnail = thumbnail_of(&decoded.frames[0]);
-            let mut full = None;
-            let frames = decoded
-                .frames
-                .into_iter()
-                .map(|frame| {
-                    let pixels = Bytes::from(frame.pixels);
-                    full.get_or_insert_with(|| pixels.clone());
-                    (rgba_handle(frame.width, frame.height, pixels), frame.delay)
-                })
-                .collect();
-            Ok(LoadedImage {
-                width,
-                height,
-                frames,
-                full,
-                svg: None,
-                thumbnail,
-            })
+            Ok(loaded_raster(decoded))
         }
     }
 }
 
+/// A decoded raster image, ready to show.
+fn loaded_raster(decoded: prev_image::decode::Decoded) -> LoadedImage {
+    let (width, height) = (decoded.width(), decoded.height());
+    let thumbnail = thumbnail_of(&decoded.frames[0]);
+    let mut full = None;
+    let frames = decoded
+        .frames
+        .into_iter()
+        .map(|frame| {
+            let pixels = Bytes::from(frame.pixels);
+            full.get_or_insert_with(|| pixels.clone());
+            (rgba_handle(frame.width, frame.height, pixels), frame.delay)
+        })
+        .collect();
+    LoadedImage {
+        width,
+        height,
+        frames,
+        full,
+        svg: None,
+        thumbnail,
+        reduced: None,
+    }
+}
+
 fn thumbnail_of(frame: &Frame) -> Handle {
-    let Some(buffer) =
-        ::image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone())
-    else {
+    // Read in place: copying a 48-megapixel photo's pixels first costs
+    // about 190 MB and time, for the same thumbnail.
+    let Some(buffer) = ::image::ImageBuffer::<::image::Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        frame.pixels.as_slice(),
+    ) else {
         return rgba_handle(1, 1, Bytes::from_static(&[0, 0, 0, 0]));
     };
     let scale = THUMBNAIL_SIZE as f32 / frame.width.max(frame.height).max(1) as f32;
@@ -542,7 +629,8 @@ fn thumbnail_of(frame: &Frame) -> Handle {
             ((frame.height as f32 * scale).round() as u32).max(1),
         )
     } else {
-        buffer
+        ::image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone())
+            .unwrap_or_default()
     };
     rgba_handle(small.width(), small.height(), small.into_raw().into())
 }
@@ -636,6 +724,12 @@ impl ImageWindow {
             notice: None,
             close_prompt: false,
             closing: false,
+            saves_running: Vec::new(),
+            metadata_running: 0,
+            save_failed: false,
+            flushing: false,
+            unsaved_prompt: false,
+            discarded: false,
             sidebar_press: None,
             drag_started: false,
             pointer_over_sidebar: false,
@@ -751,6 +845,130 @@ impl ImageWindow {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn share_status(&self) -> crate::share_macos::ShareStatus {
+        let editor = self.shown().and_then(|s| s.editor.as_ref());
+        crate::share_macos::ShareStatus {
+            edited: editor.map_or(0, |e| e.generation),
+            saved: editor.map_or(0, |e| e.saved_generation),
+            draft: self.inspector.as_ref().is_some_and(|i| {
+                i.index == self.current
+                    && (i.description != i.details.description.as_deref().unwrap_or_default()
+                        || i.keywords != i.details.keywords.join(", "))
+            }) || self.markup().is_some_and(|markup| {
+                // Markup counts as missing from the file even once
+                // exported, as the export may have gone to another file.
+                markup.window.has_annotations() || markup.window.is_typing()
+            }),
+            stale: false,
+        }
+    }
+
+    /// The images whose edits the file lacks and prev can write in place,
+    /// with their edits' generation and whether their full-size image is
+    /// drawn for it. Edits to a format prev cannot write are left out, as
+    /// before: the reader was told at the edit to export them.
+    fn unsaved(&self) -> impl Iterator<Item = (usize, u64, bool)> + '_ {
+        self.unsaved_rendering()
+            .map(|(index, generation, drawn, _)| (index, generation, drawn))
+    }
+
+    /// The same, with whether a full-size render for those edits is under
+    /// way: a colour changed with the keyboard shows only a preview, and
+    /// nothing draws the full-size image until something asks.
+    fn unsaved_rendering(&self) -> impl Iterator<Item = (usize, u64, bool, bool)> + '_ {
+        self.items.iter().enumerate().filter_map(|(index, item)| {
+            let Source::Raster(format) = item.source else {
+                return None;
+            };
+            let ItemState::Loaded(shown) = &item.state else {
+                return None;
+            };
+            let editor = shown.editor.as_ref().filter(|editor| !editor.is_saved())?;
+            SaveFormat::for_saving(format, false)?;
+            Some((
+                index,
+                editor.generation,
+                shown.kept_generation == editor.generation,
+                shown.full_rendering == Some(editor.generation),
+            ))
+        })
+    }
+
+    /// How far the files are from holding every edit the window shows.
+    pub fn save_state(&self) -> crate::saving::SaveState {
+        use crate::saving::SaveState;
+        if !self.saves_running.is_empty() || self.metadata_running > 0 {
+            return SaveState::Saving;
+        }
+        if self.discarded {
+            return SaveState::Saved;
+        }
+        let mut state = SaveState::Saved;
+        for (_, _, drawn, rendering) in self.unsaved_rendering() {
+            if self.save_failed {
+                return SaveState::Failed;
+            }
+            state = if drawn || !rendering {
+                // Written, or drawn full size then written, when flushed.
+                SaveState::Owed
+            } else {
+                // Its full-size image is being drawn, then written at once.
+                SaveState::Saving
+            };
+        }
+        state
+    }
+
+    /// For a window about to close, or prev about to quit: writes every
+    /// edit now, and those still being drawn as soon as they are.
+    pub fn flush(&mut self) -> Task<Message> {
+        if self.discarded {
+            return Task::none();
+        }
+        let unsaved: Vec<(usize, u64, bool, bool)> = self.unsaved_rendering().collect();
+        // Written through, so the next edit waits the autosave's time.
+        self.flushing = !unsaved.is_empty();
+        let mut tasks = Vec::new();
+        for (index, generation, drawn, rendering) in unsaved {
+            if drawn {
+                if !self.saves_running.contains(&(index, generation)) {
+                    tasks.push(self.autosave(index, generation));
+                }
+            } else if !rendering {
+                // Drawn full size, then written at once as flushing.
+                tasks.push(self.render_full(index));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Asks whether to close without the edits prev could not write,
+    /// offering to export a copy that holds them.
+    pub fn ask_unsaved(&mut self) {
+        self.unsaved_prompt = true;
+    }
+
+    fn unsaved_dialog<'a>(&'a self, base: Element<'a, Message>) -> Element<'a, Message> {
+        component::dialog(
+            base,
+            Some(crate::ui::Icon::Warning),
+            crate::fl!("pdf-unsaved-title"),
+            crate::fl!("image-unsaved-failed"),
+            vec![
+                crate::ui::button(Kind::Text, crate::fl!("common-cancel"))
+                    .on_press(Message::Unsaved(pdf_window::UnsavedChoice::Cancel))
+                    .into(),
+                crate::ui::button(Kind::Text, crate::fl!("pdf-unsaved-discard"))
+                    .on_press(Message::Unsaved(pdf_window::UnsavedChoice::Discard))
+                    .into(),
+                crate::ui::button(Kind::Filled, crate::fl!("pdf-unsaved-export"))
+                    .on_press(Message::Unsaved(pdf_window::UnsavedChoice::Export))
+                    .into(),
+            ],
+        )
+    }
+
     pub fn current_path(&self) -> &Path {
         &self.items[self.current].path
     }
@@ -816,12 +1034,32 @@ impl ImageWindow {
         let Some(index) = next else {
             return Task::none();
         };
+        // Photos away from the one shown are only wanted for their
+        // thumbnails, which the Mac's photo engine makes without a full
+        // decode.
+        if index.abs_diff(current) > KEEP_AROUND
+            && let Some(task) = self.start_early(index, true)
+        {
+            return task;
+        }
         let item = &mut self.items[index];
         item.state = ItemState::Loading;
+        let this_load = next_load();
+        item.load = this_load;
+        // The one shown is read once for both the photo engine's
+        // screen-sized copy, shown while the full decode runs, and prev's
+        // own decode.
+        if index == current
+            && let Some(task) = self.start_current(index, this_load)
+        {
+            return task;
+        }
+        let item = &self.items[index];
         let (path, source) = (item.path.clone(), item.source);
         Task::perform(spawn(move || load(&path, source)), move |result| {
             Message::Loaded(
                 index,
+                this_load,
                 result.unwrap_or_else(|_| Err(crate::fl!("image-loading-stopped"))),
             )
         })
@@ -836,37 +1074,74 @@ impl ImageWindow {
             | Message::CloseWindow
             | Message::ToggleAssistant
             | Message::Side(_) => Task::none(),
-            Message::Loaded(index, result) => {
+            Message::Loaded(index, load, result) => {
                 let near = index.abs_diff(self.current) <= KEEP_AROUND;
                 let Some(item) = self.items.get_mut(index) else {
                     return Task::none();
                 };
-                item.state = match result {
-                    Ok(image) => {
+                if item.load != load {
+                    return Task::none();
+                }
+                let mut reduced = Task::none();
+                let state = match result {
+                    Ok(mut image) => {
                         item.thumbnail = Some(image.thumbnail.clone());
+                        item.thumbnail_early = false;
                         item.size = Some((image.width, image.height));
                         if near {
-                            ItemState::Loaded(Box::new(Shown::new(image)))
+                            let copy = image.reduced.take();
+                            let mut shown = Box::new(Shown::new(image));
+                            if let Some((level, handle)) = copy {
+                                shown.reduced = Some((level, handle.clone()));
+                                shown.levels_pending.insert(level);
+                                reduced = allocate(handle, move |allocation| {
+                                    Message::LevelAllocated(index, load, 0, level, allocation)
+                                });
+                            }
+                            ItemState::Loaded(shown)
                         } else {
                             ItemState::Waiting
                         }
                     }
-                    Err(error) => ItemState::Failed(error),
+                    Err(error) => {
+                        // A thumbnail from the photo engine is not kept for
+                        // a file prev cannot open.
+                        if item.thumbnail_early {
+                            item.thumbnail = None;
+                            item.size = None;
+                            item.thumbnail_early = false;
+                        }
+                        ItemState::Failed(error)
+                    }
                 };
+                let item = &mut self.items[index];
+                item.state = state;
+                item.early = None;
                 let frames = if index == self.current {
                     self.restart_animation()
                 } else {
                     Task::none()
                 };
-                Task::batch([self.schedule(), self.load_next(), frames])
+                Task::batch([reduced, self.schedule(), self.load_next(), frames])
             }
-            Message::LevelReady(index, level, handle) => match handle {
-                Some(handle) => allocate(handle, move |allocation| {
-                    Message::LevelAllocated(index, level, allocation)
-                }),
-                None => self.update(Message::LevelAllocated(index, level, None)),
-            },
-            Message::LevelAllocated(index, level, allocation) => {
+            Message::Early(index, load, only_thumbnail, image) => {
+                self.early_arrived(index, load, only_thumbnail, image)
+            }
+            Message::LevelReady(index, load, generation, level, handle) => {
+                if !self.is_current_version(index, load, generation) {
+                    return Task::none();
+                }
+                match handle {
+                    Some(handle) => allocate(handle, move |allocation| {
+                        Message::LevelAllocated(index, load, generation, level, allocation)
+                    }),
+                    None => self.update(Message::LevelAllocated(index, load, generation, level, None)),
+                }
+            }
+            Message::LevelAllocated(index, load, generation, level, allocation) => {
+                if !self.is_current_version(index, load, generation) {
+                    return Task::none();
+                }
                 if let Some(shown) = self.shown_mut(index) {
                     shown.levels_pending.remove(&level);
                     if let Some(allocation) = allocation {
@@ -948,6 +1223,24 @@ impl ImageWindow {
                 self.markup_exported(index, edits, result)
             }
             Message::Close(choice) => self.close_choice(choice),
+            Message::Unsaved(choice) => {
+                self.unsaved_prompt = false;
+                match choice {
+                    pdf_window::UnsavedChoice::Cancel => Task::none(),
+                    pdf_window::UnsavedChoice::Discard => {
+                        self.discarded = true;
+                        self.closing = true;
+                        Task::none()
+                    }
+                    pdf_window::UnsavedChoice::Export => {
+                        let first = self.unsaved().next().map(|(index, _, _)| index);
+                        match first {
+                            Some(index) => Task::batch([self.select(index), self.export()]),
+                            None => Task::none(),
+                        }
+                    }
+                }
+            }
             Message::SidebarPressed(index) => self.sidebar_pressed(index),
             Message::SidebarMoved(point) => {
                 self.sidebar_moved(point);
@@ -1018,6 +1311,14 @@ impl ImageWindow {
             }
             Message::AutosaveDue(index, generation) => self.autosave(index, generation),
             Message::Saved(index, generation, result) => {
+                if let Some(at) = self
+                    .saves_running
+                    .iter()
+                    .position(|running| *running == (index, generation))
+                {
+                    self.saves_running.remove(at);
+                }
+                self.save_failed = result.is_err();
                 match result {
                     Ok(()) => {
                         if let Some(editor) = self
@@ -1026,6 +1327,11 @@ impl ImageWindow {
                         {
                             editor.saved_generation = editor.saved_generation.max(generation);
                             editor.original_kept = true;
+                        }
+                        // Written through: later edits wait the autosave's
+                        // time again, as File > Share leaves the window open.
+                        if self.unsaved().next().is_none() {
+                            self.flushing = false;
                         }
                         return self.refresh_inspector();
                     }
@@ -1143,6 +1449,7 @@ impl ImageWindow {
                 metadata::remove_location(bytes).map_err(|error| error.describe())
             }),
             Message::MetadataSaved(result) => {
+                self.metadata_running = self.metadata_running.saturating_sub(1);
                 if let Err(error) = result {
                     self.notice = Some(error);
                 }
@@ -1528,16 +1835,34 @@ impl ImageWindow {
             return Task::none();
         };
         let (width, height) = (shown.image.width, shown.image.height);
+        let generation = shown.shown_generation;
+        let load = self.items[index].load;
         Task::perform(
             spawn(move || downscale(&full, width, height, level)),
-            move |result| Message::LevelReady(index, level, result.ok().flatten()),
+            move |result| {
+                Message::LevelReady(index, load, generation, level, result.ok().flatten())
+            },
         )
+    }
+
+    /// Whether a result made for `load` of image `index`, from its pixels
+    /// at edit `generation`, is still for what the image holds.
+    fn is_current_version(&self, index: usize, load: u64, generation: u64) -> bool {
+        let Some(item) = self.items.get(index) else {
+            return false;
+        };
+        let ItemState::Loaded(shown) = &item.state else {
+            return false;
+        };
+        item.load == load && shown.shown_generation == generation
     }
 
     /// The handle to draw: a newer edit preview, the animation frame, the
     /// best downscaled copy, the SVG render, or the full image.
     fn display_handle(&self) -> Option<&Handle> {
-        let shown = self.shown()?;
+        let Some(shown) = self.shown() else {
+            return self.early_handle();
+        };
         if let Some((generation, allocation)) = &shown.preview
             && *generation > shown.shown_generation
         {
@@ -1560,6 +1885,25 @@ impl ImageWindow {
             .levels
             .get(&level)
             .map(Allocation::handle)
+            .or_else(|| {
+                // Until the copy for this level is on the GPU: the copy made
+                // with the decode, from its own pixels, if it has the
+                // detail; else, for a photo the Mac's photo engine showed
+                // first, rather than sending the whole photo to the GPU for
+                // a reduced view, its thumbnail.
+                let reduced = shown
+                    .reduced
+                    .as_ref()
+                    .filter(|(reduced, _)| *reduced <= level)
+                    .map(|(_, handle)| handle);
+                let item = &self.items[self.current];
+                let full_on_gpu = shown.full_allocation.is_some();
+                reduced.or_else(|| {
+                    (early::in_play(item.source) && level > 1 && !full_on_gpu)
+                        .then_some(item.thumbnail.as_ref())
+                        .flatten()
+                })
+            })
             .or_else(|| shown.image.frames.first().map(|(handle, _)| handle))
     }
 
@@ -1745,15 +2089,16 @@ impl ImageWindow {
         )
     }
 
-    fn render_full(&self, index: usize) -> Task<Message> {
-        let Some(editor) = self.items.get(index).and_then(|item| match &item.state {
-            ItemState::Loaded(shown) => shown.editor.as_ref(),
-            _ => None,
-        }) else {
+    fn render_full(&mut self, index: usize) -> Task<Message> {
+        let Some(shown) = self.shown_mut(index) else {
+            return Task::none();
+        };
+        let Some(editor) = shown.editor.as_ref() else {
             return Task::none();
         };
         let generation = editor.generation;
         let job = editor.render_full();
+        shown.full_rendering = Some(generation);
         Task::perform(spawn(move || Arc::new(job())), move |result| match result {
             Ok(frame) => Message::FullRendered(index, generation, frame),
             Err(_) => Message::Saved(
@@ -1770,6 +2115,9 @@ impl ImageWindow {
         let Some(shown) = self.shown_mut(index) else {
             return Task::none();
         };
+        if shown.full_rendering == Some(generation) {
+            shown.full_rendering = None;
+        }
         let latest = shown.editor.as_ref().map_or(0, |editor| editor.generation);
         if generation != latest {
             return Task::none();
@@ -1778,6 +2126,9 @@ impl ImageWindow {
         shown.kept_generation = generation;
         self.items[index].thumbnail = Some(thumbnail_of(frame));
         self.items[index].size = Some((frame.width, frame.height));
+        if self.flushing {
+            return self.autosave(index, generation);
+        }
         Task::perform(
             spawn(move || std::thread::sleep(AUTOSAVE_DELAY)),
             move |_| Message::AutosaveDue(index, generation),
@@ -1812,6 +2163,7 @@ impl ImageWindow {
         shown.image.full = Some(pixels);
         shown.levels.clear();
         shown.levels_pending.clear();
+        shown.reduced = None;
         shown.shown_generation = generation;
         self.schedule()
     }
@@ -1846,6 +2198,7 @@ impl ImageWindow {
         };
         let keep_original = !editor.original_kept;
         let frame = Arc::clone(frame);
+        self.saves_running.push((index, generation));
         Task::perform(
             spawn(move || editor::save_in_place(&path, &frame, save_format, keep_original)),
             move |result| {
@@ -1874,6 +2227,8 @@ impl ImageWindow {
         {
             editor.original_kept = true;
         }
+        // Closing and quitting wait for it.
+        self.metadata_running += 1;
         Task::perform(
             spawn(move || editor::edit_metadata(&path, keep_original, edit)),
             |result| {
@@ -1970,7 +2325,9 @@ impl ImageWindow {
                 },
             );
         }
-        let Some(frame) = self.shown().and_then(Shown::current_frame) else {
+        // With the latest edit, even one whose full-size image is still
+        // being drawn.
+        let Some(frame) = self.shown().and_then(Shown::latest_frame) else {
             return Task::none();
         };
         if self
@@ -1984,7 +2341,10 @@ impl ImageWindow {
         let original = self.items[self.current].path.clone();
         let PendingExport { path, format, .. } = pending;
         Task::perform(
-            spawn(move || editor::export(&original, &frame, &path, format).map(|()| path)),
+            spawn(move || {
+                let frame = frame.draw();
+                editor::export(&original, &frame, &path, format).map(|()| path)
+            }),
             |result| {
                 Message::Exported(result.unwrap_or_else(|_| Err(crate::fl!("export-stopped"))))
             },
@@ -2034,24 +2394,18 @@ impl ImageWindow {
             return Some((page.boxed(), title));
         }
         let frame = self.printed_frame()?;
-        let (width, height) = (frame.width as f32, frame.height as f32);
-        let marked = self.marked_frame(
-            self.current,
-            Arc::clone(&frame),
-            crate::fl!("print-stopped"),
-        );
+        let marked = self.marked_frame(self.current, frame, crate::fl!("print-stopped"));
         let page = async move {
-            let frame = match marked {
-                Some(marked) => marked.await?,
-                None => Arc::unwrap_or_clone(frame),
-            };
+            let frame = marked.await?;
+            let (width, height) = (frame.width as f32, frame.height as f32);
             Ok(crate::print::picture_page(frame, width, height))
         };
         Some((page.boxed(), title))
     }
 
-    /// The image shown, with its edits; for an animation, the frame shown.
-    fn printed_frame(&self) -> Option<Arc<Frame>> {
+    /// The image shown, with every edit, even one whose full-size image
+    /// is still being drawn; for an animation, the frame shown.
+    fn printed_frame(&self) -> Option<LatestFrame> {
         let shown = self.shown()?;
         if shown.image.frames.len() > 1
             && let Some((
@@ -2064,14 +2418,14 @@ impl ImageWindow {
                 _,
             )) = shown.image.frames.get(self.frame)
         {
-            return Some(Arc::new(Frame {
+            return Some(LatestFrame::Drawn(Arc::new(Frame {
                 width: *width,
                 height: *height,
                 pixels: pixels.to_vec(),
                 delay: Duration::ZERO,
-            }));
+            })));
         }
-        shown.current_frame()
+        shown.latest_frame()
     }
 
     /// Whether the image shown can be edited: not an SVG drawing or an
@@ -2272,6 +2626,7 @@ impl ImageWindow {
             || self.pending_export.is_some()
             || self.export_dialog_open()
             || self.close_prompt
+            || self.unsaved_prompt
             || self.markup_holds_bars();
         let bars = component::window_bars(self.toolbar(), markup_bar, content.into(), shown);
         // The panels on the right run the window's whole height, and the
@@ -2287,7 +2642,7 @@ impl ImageWindow {
             .width(Fill)
             .height(Fill)
             .style(style::surface);
-        let page: Element<'_, Message> = match &self.notice {
+        let page: Element<'_, Message> = match self.notice.as_ref() {
             Some(notice) => {
                 component::snackbar_above_bar(page, notice, Message::DismissNotice, bottom)
             }
@@ -2303,6 +2658,8 @@ impl ImageWindow {
         };
         let page = if self.close_prompt {
             self.close_prompt_view(page)
+        } else if self.unsaved_prompt {
+            self.unsaved_dialog(page)
         } else {
             page
         };

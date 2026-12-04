@@ -390,6 +390,12 @@ pages-export-stopped = a exportação foi interrompida
 # Under the app name in a window with no file open.
 app-start-hint = Abra ou solte um arquivo PDF, de imagem, SVG ou Markdown.
 app-start-open = Abrir…
+app-start-recent = Recentes
+app-start-show-all = Mostrar Tudo
+app-start-recent-files = Arquivos Recentes
+app-start-search = Buscar arquivos recentes
+app-start-no-matches = Nenhum resultado
+app-changed-while-opening = Este arquivo mudou enquanto era aberto, então pode não ser o arquivo que a prévia mostrava.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (desenvolvimento)
 # $kind is one of the app-kind- names below.
@@ -516,6 +522,8 @@ settings-auto-hide-note = A barra de ferramentas flutua sobre o documento e se r
 settings-animations = Animações
 settings-animations-note = Barras e painéis deslizantes, diálogos que crescem e botões com efeito de mola.
 settings-animations-reduced = Desativadas enquanto o sistema pedir movimento reduzido.
+settings-recent-previews = Mostrar prévias dos arquivos recentes
+settings-recent-previews-note = Uma pequena imagem de cada PDF ou imagem recente na janela inicial, feita por um auxiliar separado e restrito. Desligado, as linhas mostram o bloco do seu tipo e nenhum arquivo recente é lido.
 settings-corner-radius = Raio dos cantos
 settings-corner-radius-note = Para diálogos e a barra de ferramentas flutuante.
 # $radius is a whole number of pixels.
@@ -827,8 +835,11 @@ menu-show-all = Mostrar Tudo
 menu-quit = Encerrar prev
 menu-file = Arquivo
 menu-open = Abrir…
+menu-open-recent = Abrir Recente
+menu-clear-recent = Limpar Menu
 menu-close = Fechar Janela
 menu-export = Exportar…
+menu-share = Compartilhar
 menu-print = Imprimir…
 menu-edit = Editar
 menu-undo = Desfazer
@@ -1001,3 +1012,6 @@ assistant-problem-unreachable = O prev não conseguiu acessar { $provider }. Ver
 assistant-problem-refused = { $model } se recusou a responder.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } não respondeu: { $message }
+
+pdf-look-up = Consultar “{ $text }”
+pdf-open-link = Abrir link

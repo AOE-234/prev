@@ -390,6 +390,12 @@ pages-export-stopped = صادر کردن متوقف شد
 # Under the app name in a window with no file open.
 app-start-hint = یک پروندهٔ PDF، تصویر، SVG یا Markdown را باز کنید یا اینجا رها کنید.
 app-start-open = باز کردن…
+app-start-recent = اخیر
+app-start-show-all = نمایش همه
+app-start-recent-files = فایل‌های اخیر
+app-start-search = جستجو در فایل‌های اخیر
+app-start-no-matches = موردی یافت نشد
+app-changed-while-opening = این فایل هنگام باز شدن تغییر کرد، پس شاید همان فایلی نباشد که پیش‌نمایشش نشان می‌داد.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (نسخهٔ توسعه)
 # $kind is one of the app-kind- names below.
@@ -516,6 +522,8 @@ settings-auto-hide-note = نوار ابزار روی سند شناور است و
 settings-animations = پویانمایی‌ها
 settings-animations-note = نوارها و پنل‌های لغزان، پنجره‌های گفتگوی بازشونده و دکمه‌های فنری.
 settings-animations-reduced = وقتی سیستم کاهش حرکت را درخواست کند، خاموش است.
+settings-recent-previews = نمایش پیش‌نمایش فایل‌های اخیر
+settings-recent-previews-note = تصویری کوچک از هر PDF یا تصویر اخیر در پنجرهٔ شروع، ساخته‌شده توسط یک کمک‌کنندهٔ جدا و محدود. در حالت خاموش، ردیف‌ها کاشی نوع خود را نشان می‌دهند و هیچ فایل اخیری خوانده نمی‌شود.
 settings-corner-radius = شعاع گوشه‌ها
 settings-corner-radius-note = برای پنجره‌های گفتگو و نوار ابزار شناور.
 # $radius is a whole number of pixels.
@@ -829,6 +837,7 @@ menu-file = پرونده
 menu-open = باز کردن…
 menu-close = بستن پنجره
 menu-export = صادر کردن…
+menu-share = اشتراک‌گذاری
 menu-print = چاپ…
 menu-edit = ویرایش
 menu-undo = واگرد
@@ -1000,3 +1009,6 @@ assistant-problem-unreachable = prev نتوانست به { $provider } دستر�
 assistant-problem-refused = { $model } از پاسخ دادن خودداری کرد.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } پاسخ نداد: { $message }
+
+pdf-look-up = جست‌وجوی «{ $text }»
+pdf-open-link = باز کردن پیوند

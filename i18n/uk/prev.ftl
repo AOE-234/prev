@@ -413,6 +413,12 @@ pages-export-stopped = експорт перервано
 # Under the app name in a window with no file open.
 app-start-hint = Відкрийте або перетягніть сюди документ PDF, зображення, малюнок SVG чи файл Markdown.
 app-start-open = Відкрити…
+app-start-recent = Нещодавні
+app-start-show-all = Показати все
+app-start-recent-files = Нещодавні файли
+app-start-search = Пошук у нещодавніх файлах
+app-start-no-matches = Нічого не знайдено
+app-changed-while-opening = Цей файл змінився під час відкриття, тож це може бути не той файл, який показувала мініатюра.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (розробка)
 # $kind is one of the app-kind- names below.
@@ -544,6 +550,8 @@ settings-auto-hide-note = Панель інструментів розташов
 settings-animations = Анімація
 settings-animations-note = Висувні панелі, діалоги, що розгортаються, і пружні кнопки.
 settings-animations-reduced = Вимкнено, поки в системі ввімкнено зменшення руху.
+settings-recent-previews = Показувати мініатюри недавніх файлів
+settings-recent-previews-note = Маленьке зображення кожного недавнього PDF або зображення у стартовому вікні, яке робить окремий ізольований помічник. Якщо вимкнено, рядки показують плитку свого типу і недавні файли не читаються.
 settings-corner-radius = Радіус заокруглення
 settings-corner-radius-note = Для діалогів і плаваючої панелі інструментів.
 # $radius is a whole number of pixels.
@@ -858,8 +866,11 @@ menu-show-all = Показати всі
 menu-quit = Вийти з prev
 menu-file = Файл
 menu-open = Відкрити…
+menu-open-recent = Відкрити недавні
+menu-clear-recent = Очистити меню
 menu-close = Закрити вікно
 menu-export = Експортувати…
+menu-share = Поширити
 menu-print = Друкувати…
 menu-edit = Редагування
 menu-undo = Відмінити
@@ -1031,3 +1042,6 @@ assistant-problem-unreachable = prev не вдалося зв’язатися �
 assistant-problem-refused = Модель { $model } відмовилася відповідати.
 # $message is what the provider said, untranslated.
 assistant-problem-other = Модель { $model } не відповіла: { $message }
+
+pdf-look-up = Знайти «{ $text }» у словнику
+pdf-open-link = Відкрити посилання

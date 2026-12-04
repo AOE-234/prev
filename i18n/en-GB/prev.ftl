@@ -71,3 +71,11 @@ menu-minimize = Minimise
 markup-text-box-color = Box colour
 assistant-compacting = Summarising the earlier chat
 assistant-compacted = The chat was getting too long for { $model } to read at once, so its earlier part was summarised. The assistant may read some pages again.
+
+pdf-look-up = Look Up “{ $text }”
+pdf-open-link = Open Link
+
+settings-recent-previews = Show previews of recent files
+settings-recent-previews-note = A small picture of each recent PDF or image in the start window, made by a separate, locked-down helper. Off, rows show their type’s tile and no recent file is read.
+
+app-changed-while-opening = This file or its folder changed while it was opening, so it may not match the preview you clicked. Check that it is the file you meant.

@@ -325,6 +325,12 @@ pages-export-stopped = ஏற்றுமதி நின்றுவிட்�
 
 app-start-hint = PDF, படம், SVG அல்லது Markdown கோப்பைத் திறக்கவும் அல்லது இங்கே விடவும்.
 app-start-open = திற…
+app-start-recent = சமீபத்தியவை
+app-start-show-all = அனைத்தையும் காட்டு
+app-start-recent-files = சமீபத்திய கோப்புகள்
+app-start-search = சமீபத்திய கோப்புகளில் தேடு
+app-start-no-matches = பொருத்தங்கள் இல்லை
+app-changed-while-opening = இந்தக் கோப்பு திறக்கப்படும்போது மாறியது, எனவே இது அதன் முன்னோட்டம் காட்டிய கோப்பாக இல்லாமல் இருக்கலாம்.
 app-title-dev = { $title } (மேம்பாடு)
 app-viewer-missing = { $kind }: இந்தக் காட்டி இன்னும் உருவாக்கப்படவில்லை.
 app-cannot-open = prev-ஆல் இந்த வகைக் கோப்பைத் திறக்க முடியாது.
@@ -433,6 +439,8 @@ settings-auto-hide-note = கருவிப்பட்டி ஆவணத்�
 settings-animations = அனிமேஷன்கள்
 settings-animations-note = நகரும் பட்டிகளும் பலகங்களும், விரியும் உரையாடல்களும், துள்ளும் பொத்தான்களும்.
 settings-animations-reduced = கணினி குறைந்த இயக்கத்தைக் கோரும்போது முடக்கப்படும்.
+settings-recent-previews = சமீபத்திய கோப்புகளின் முன்னோட்டங்களைக் காட்டு
+settings-recent-previews-note = தொடக்கச் சாளரத்தில் ஒவ்வொரு சமீபத்திய PDF அல்லது படத்தின் சிறிய படம், தனியான, கட்டுப்படுத்தப்பட்ட உதவியாளரால் உருவாக்கப்படுகிறது. அணைத்தால், வரிசைகள் அவற்றின் வகையின் ஓடுகளைக் காட்டும், எந்தச் சமீபத்திய கோப்பும் படிக்கப்படாது.
 settings-corner-radius = மூலை ஆரம்
 settings-corner-radius-note = உரையாடல்களுக்கும் மிதக்கும் கருவிப்பட்டிக்கும்.
 settings-corner-radius-value = { $radius } px
@@ -690,6 +698,7 @@ menu-file = கோப்பு
 menu-open = திற…
 menu-close = சாளரத்தை மூடு
 menu-export = ஏற்றுமதி செய்…
+menu-share = பகிர்
 menu-print = அச்சிடு…
 menu-edit = திருத்து
 menu-undo = செயல்தவிர்
@@ -861,3 +870,6 @@ assistant-problem-unreachable = prev-ஆல் { $provider } ஐ அடைய �
 assistant-problem-refused = { $model } பதிலளிக்க மறுத்துவிட்டது.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } பதிலளிக்கவில்லை: { $message }
+
+pdf-look-up = “{ $text }” என்பதன் பொருளைப் பார்
+pdf-open-link = இணைப்பைத் திற

@@ -44,6 +44,16 @@ impl Engine for MupdfEngine {
             draft: None,
         }))
     }
+
+    fn open_bytes(&self, bytes: &[u8]) -> Result<Box<dyn Document>> {
+        let document =
+            PdfDocument::from_bytes(bytes).map_err(|error| Error::Open(error.to_string()))?;
+        Ok(Box::new(MupdfDocument {
+            document,
+            rewrite: false,
+            draft: None,
+        }))
+    }
 }
 
 struct MupdfDocument {
@@ -274,6 +284,12 @@ impl Document for MupdfDocument {
         self.document.has_unsaved_changes()
     }
 
+    /// MuPDF writes a repaired file only whole, never appending to it,
+    /// and says so; nothing else stops that in a document just opened.
+    fn was_repaired(&self) -> bool {
+        !self.document.can_be_saved_incrementally()
+    }
+
     fn save(&mut self) -> Result<Vec<u8>> {
         let mut options = mupdf::pdf::PdfWriteOptions::default();
         if self.rewrite {
@@ -339,6 +355,10 @@ impl Document for MupdfDocument {
 
     fn export(&mut self, options: &ExportOptions) -> Result<Vec<u8>> {
         mupdf_pages::export(&self.document, options)
+    }
+
+    fn copy_whole(&self) -> Result<Vec<u8>> {
+        mupdf_pages::copy_whole(&self.document)
     }
 
     fn lift_annotation(&self, page: usize, id: &str) -> Result<Lifted> {

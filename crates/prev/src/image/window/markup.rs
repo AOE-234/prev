@@ -11,7 +11,9 @@ use prev_pdf::geometry::PixelRect;
 use prev_pdf::worker::flatten;
 
 use super::dnd::OnOpen;
-use super::{CloseChoice, ImageWindow, ItemState, Markup, Message, PendingExport, Source};
+use super::{
+    CloseChoice, ImageWindow, ItemState, LatestFrame, Markup, Message, PendingExport, Source,
+};
 use crate::i18n::Describe;
 use crate::image::editor::{self, spawn};
 use crate::pdf::window::{self as pdf_window, PdfWindow};
@@ -305,11 +307,11 @@ impl ImageWindow {
     pub(super) fn export_marked(
         &mut self,
         pending: PendingExport,
-        frame: Arc<Frame>,
+        frame: LatestFrame,
     ) -> Option<Task<Message>> {
         let index = self.current;
-        let marked = self.marked_frame(index, frame, crate::fl!("export-stopped"))?;
         let edits = self.items[index].markup.as_ref()?.window.edits();
+        let marked = self.marked_frame(index, frame, crate::fl!("export-stopped"));
         let original = self.items[index].path.clone();
         let PendingExport { path, format, .. } = pending;
         Some(Task::perform(
@@ -323,23 +325,33 @@ impl ImageWindow {
         ))
     }
 
-    /// `frame` with image `index`'s markup drawn over it, once the markup
-    /// is drawn, if it has any; `stopped` says so if the drawing stops.
+    /// `frame`, drawn off the interface's thread, with image `index`'s
+    /// markup drawn over it if it has any, once the markup is drawn;
+    /// `stopped` says so if the drawing stops.
     pub(super) fn marked_frame(
         &self,
         index: usize,
-        frame: Arc<Frame>,
+        frame: LatestFrame,
         stopped: String,
-    ) -> Option<impl Future<Output = Result<Frame, String>> + Send + 'static> {
-        let markup = self.items[index].markup.as_ref()?;
-        if !markup.window.has_annotations() {
-            return None;
-        }
-        let layer = markup.window.document()?.annotation_layer(0);
-        let scale = markup.scale;
-        Some(async move {
-            let display = flatten(layer.await).map_err(|error| error.describe())?;
+    ) -> impl Future<Output = Result<Frame, String>> + Send + 'static {
+        let layer = self.items[index]
+            .markup
+            .as_ref()
+            .filter(|markup| markup.window.has_annotations())
+            .and_then(|markup| Some((markup.window.document()?.annotation_layer(0), markup.scale)));
+        async move {
+            let layer = match layer {
+                Some((layer, scale)) => Some((
+                    flatten(layer.await).map_err(|error| error.describe())?,
+                    scale,
+                )),
+                None => None,
+            };
             spawn(move || {
+                let frame = frame.draw();
+                let Some((display, scale)) = layer else {
+                    return Ok(Arc::unwrap_or_clone(frame));
+                };
                 let area = PixelRect {
                     x: 0,
                     y: 0,
@@ -353,7 +365,7 @@ impl ImageWindow {
             })
             .await
             .unwrap_or(Err(stopped))
-        })
+        }
     }
 
     pub(super) fn markup_exported(

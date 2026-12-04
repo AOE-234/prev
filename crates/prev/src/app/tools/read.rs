@@ -275,10 +275,7 @@ pub(super) fn view_note(app: &Prev, id: window::Id) -> Option<String> {
     let (_, shown) = app.shown(Some(number(id))).ok()?;
     match shown {
         Shown::Pdf(viewer) => {
-            let page = viewer
-                .layout
-                .current_page(&viewer.view)
-                .unwrap_or(viewer.current);
+            let page = viewer.assistant_page();
             let mut note = format!("Page {} of {} is in view.", page + 1, viewer.page_count());
             if let Some(text) = viewer
                 .selected_text()
@@ -330,7 +327,7 @@ impl Prev {
     pub(super) fn shown(&self, window: Option<u64>) -> Result<(window::Id, Shown<'_>), Error> {
         let id = self.tool_window(window)?;
         let shown = match &self.windows[&id].content {
-            Content::Start => Shown::Start,
+            Content::Start(_) => Shown::Start,
             Content::Document(document) => {
                 if let Some(pdf) = &document.pdf {
                     Shown::Pdf(pdf.viewer().ok_or_else(|| {
@@ -366,11 +363,8 @@ impl Prev {
     /// The path of the file window `id` shows.
     pub(super) fn shown_path(&self, id: window::Id) -> Option<PathBuf> {
         match &self.windows.get(&id)?.content {
-            Content::Document(document) => Some(document.images.as_ref().map_or_else(
-                || document.path.clone(),
-                |images| images.current_path().into(),
-            )),
-            Content::Start => None,
+            Content::Document(document) => Some(document.shown_path().to_owned()),
+            Content::Start(_) => None,
         }
     }
 }
@@ -390,11 +384,7 @@ impl Shown<'_> {
 fn page_index(viewer: &PdfViewer, page: Option<usize>) -> Result<usize, Error> {
     let count = viewer.page_count();
     match page {
-        None => Ok(viewer
-            .layout
-            .current_page(&viewer.view)
-            .unwrap_or(viewer.current)
-            .min(count.saturating_sub(1))),
+        None => Ok(viewer.assistant_page().min(count.saturating_sub(1))),
         Some(page) if (1..=count).contains(&page) => Ok(page - 1),
         Some(page) => Err(invalid(format!(
             "Page {page} is not in the document, which has {count} pages."
@@ -756,10 +746,7 @@ fn current_view(app: &mut Prev, input: On, answer: &Answer) -> Task<Message> {
                 .collect();
             visible.sort_unstable();
             // The page most in view, as the page box shows it.
-            let page = viewer
-                .layout
-                .current_page(&viewer.view)
-                .unwrap_or(viewer.current);
+            let page = viewer.assistant_page();
             view["page"] = json!(page + 1);
             view["pages"] = json!(viewer.page_count());
             view["visible_pages"] = json!(visible);

@@ -183,7 +183,7 @@ impl Prev {
                     markdown.set_assistant_shown(open);
                 }
             }
-            super::super::Content::Start => {}
+            super::super::Content::Start(_) => {}
         }
         if open {
             operation::focus(input)
@@ -237,7 +237,7 @@ impl Prev {
                     };
                     Some(format!("{name}, {kind}"))
                 }
-                super::super::Content::Start => None,
+                super::super::Content::Start(_) => None,
             });
         let summary = tools::summary(self, id)
             .map(|summary| format!(" {summary}"))

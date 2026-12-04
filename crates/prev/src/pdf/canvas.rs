@@ -25,6 +25,8 @@ const LINE_SCROLL_ZOOM: f32 = 1.1;
 pub struct PageCanvas<'a, Message> {
     viewer: &'a PdfViewer,
     on_message: Box<dyn Fn(PdfMessage) -> Message + 'a>,
+    #[cfg(target_os = "macos")]
+    pub(super) on_context: Option<fn(f32, f32) -> Message>,
     /// Page background, black in slideshow.
     backdrop: Option<Color>,
 }
@@ -35,6 +37,8 @@ impl<'a, Message> PageCanvas<'a, Message> {
             viewer,
             on_message: Box::new(on_message),
             backdrop: None,
+            #[cfg(target_os = "macos")]
+            on_context: None,
         }
     }
 
@@ -47,10 +51,22 @@ impl<'a, Message> PageCanvas<'a, Message> {
 #[derive(Default)]
 struct State {
     pressed: bool,
-    /// Where a pan last had the pointer, in window coordinates; set by the
-    /// first move, as the cursor the press comes with is offset by the
-    /// scroll position. Whether a pan is under way is the viewer's.
+    /// Where a pan last had the pointer, in window coordinates.
     pan_from: Option<iced::Point>,
+    /// Where the pointer last moved to, in window coordinates, which a pan
+    /// starts from, so the content follows the pointer from the press on.
+    /// The cursor a press comes with is offset by the scroll position.
+    /// `None` until a move since this state was made, when the pan starts
+    /// at its first move instead.
+    pointer: Option<iced::Point>,
+    /// Whether a pan is under way, as this canvas last saw; `None` once its
+    /// state is made anew, when the viewer's copy says.
+    panning: Option<bool>,
+    /// Whether Command and Shift are held, as this canvas last saw and told
+    /// the viewer; `None` once its state is made anew, when the viewer's
+    /// copy, a message behind, says.
+    command: Option<bool>,
+    shift: Option<bool>,
     last_click: Option<Click>,
     modifiers: Modifiers,
     reported_view: Option<Area>,
@@ -68,7 +84,8 @@ fn visible_area(bounds: Rectangle, viewport: &Rectangle) -> Area {
 
 /// Pixels of scrolling that make one zoom step. macOS reports most mice,
 /// not only touchpads, as moving by pixels, a few at a time, so a notch
-/// there is only a handful of them.
+/// there is only a handful of them; they are points there, on any display
+/// (see the winit patch).
 const PIXELS_PER_ZOOM_STEP: f32 = if cfg!(target_os = "macos") { 3.0 } else { 40.0 };
 
 /// How many zoom steps a wheel event makes. A mouse wheel moves by whole
@@ -198,33 +215,115 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         }
 
         let to_document = |point: iced::Point| (point.x - bounds.x, point.y - bounds.y);
+        // The viewer's copy is a message behind: a press and its release
+        // that come together would otherwise leave a pan going.
+        let panning = state.panning.unwrap_or(self.viewer.panning());
+        let pointer = state.pointer;
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.pointer = Some(*position);
+                // A pinch zooms only over the page, not lists and sliders.
+                #[cfg(target_os = "macos")]
+                winit::platform::pinch::set_zooms(cursor.is_over(*viewport));
+                // A force click on a word looks it up, as in Preview. It
+                // comes as a cursor move with the place noted by winit.
+                #[cfg(target_os = "macos")]
+                if let Some(at) = winit::platform::force_click::take()
+                    && let Some(over) = cursor.position_over(*viewport)
+                {
+                    // The event has window coordinates; the cursor given to
+                    // this widget is already moved by the scroll offset.
+                    let (x, y) = (over.x - bounds.x, over.y - bounds.y);
+                    if self.viewer.link_at(x, y).is_some() {
+                        shell.publish((self.on_message)(PdfMessage::Peek { x, y }));
+                    } else if let Some((word, origin, height)) = self.viewer.word_at(x, y) {
+                        let view = (
+                            at.0 + f64::from(origin.0 - x),
+                            at.1 + f64::from(origin.1 - y),
+                        );
+                        crate::lookup_macos::show(&word, view, f64::from(height / 1.2));
+                    }
+                }
+            }
+            // Positions from before may be in another scale, or stale.
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Rescaled(_)) => {
+                state.pointer = None;
+                #[cfg(target_os = "macos")]
+                winit::platform::pinch::set_zooms(false);
+            }
+            _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(open) = self.on_context
+            && let Event::Mouse(mouse::Event::ButtonPressed(button)) = event
+            && super::context_macos::secondary(*button, state.modifiers)
+            && let Some(at) = cursor.position_over(*viewport)
+        {
+            let (x, y) = to_document(at);
+            if self.viewer.layout.hit(x, y).is_some() {
+                shell.publish(open(x, y));
+            }
+            shell.capture_event();
+            return;
+        }
+        if self.viewer.peek.is_some() {
+            match event {
+                // A click in the peek goes there, one elsewhere closes it.
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+                    let inside = peek_rect(self.viewer, bounds, viewport)
+                        .zip(cursor.position())
+                        .is_some_and(|(rect, point)| rect.contains(point));
+                    shell.publish((self.on_message)(if inside {
+                        PdfMessage::OpenPeek
+                    } else {
+                        PdfMessage::Unpeek
+                    }));
+                    shell.capture_event();
+                    return;
+                }
+                Event::Mouse(mouse::Event::WheelScrolled { .. })
+                | Event::Keyboard(keyboard::Event::KeyPressed { .. }) => {
+                    shell.publish((self.on_message)(PdfMessage::Unpeek));
+                }
+                _ => {}
+            }
+        }
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                // Always sent: this widget's state is new whenever the
-                // layout around it changes, so it cannot tell what changed.
-                if modifiers.shift() != self.viewer.shift() {
+                // Compared with what this canvas last told the viewer, as
+                // the viewer's copy is a message behind: a key pressed and
+                // let go in one batch, as a pinch does with Command, would
+                // otherwise send the press and not the release.
+                if modifiers.shift() != state.shift.unwrap_or(self.viewer.shift()) {
                     shell.publish((self.on_message)(PdfMessage::Shift(modifiers.shift())));
                 }
                 // With the command key, a drag pans and the pointer stays
                 // the plain arrow over text.
-                if modifiers.command() != self.viewer.command() {
+                if modifiers.command() != state.command.unwrap_or(self.viewer.command()) {
                     shell.publish((self.on_message)(PdfMessage::Command(modifiers.command())));
                 }
+                state.shift = Some(modifiers.shift());
+                state.command = Some(modifiers.command());
                 state.modifiers = *modifiers
             }
             // With the command key (Ctrl, ⌘ on macOS), dragging moves the
             // view around whatever tool is chosen. The middle button
             // scrolls as in a browser, which the scrollable does.
+            // The canvas's own record comes first: the viewer's copy is a
+            // message behind, so a click straight after the key went down
+            // would select text instead, and one straight after it came up
+            // would pan.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if self.viewer.command() =>
+                if state.command.unwrap_or(self.viewer.command()) =>
             {
                 if cursor.position_over(*viewport).is_some() {
-                    state.pan_from = None;
+                    state.pan_from = pointer;
+                    state.panning = Some(true);
                     shell.publish((self.on_message)(PdfMessage::Panning(true)));
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::CursorMoved { position }) if self.viewer.panning() => {
+            Event::Mouse(mouse::Event::CursorMoved { position }) if panning => {
                 if let Some(from) = state.pan_from.replace(*position) {
                     // The content moves under the pointer, so scroll against it.
                     let (dx, dy) = (from.x - position.x, from.y - position.y);
@@ -234,10 +333,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if self.viewer.panning() =>
-            {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if panning => {
                 state.pan_from = None;
+                state.panning = Some(false);
                 shell.publish((self.on_message)(PdfMessage::Panning(false)));
                 shell.capture_event();
             }
@@ -278,6 +376,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                 let (x, y) = cursor.land().position().map_or((0.0, 0.0), to_document);
                 shell.publish((self.on_message)(PdfMessage::Release { x, y }));
             }
+            // A wheel or touchpad brushed during a pan would zoom about the
+            // pointer and throw the view; the drag keeps it.
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) if panning => {
+                shell.capture_event();
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if state.modifiers.command() => {
                 let Some(position) = cursor.position_over(*viewport) else {
                     return;
@@ -300,16 +403,20 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: Cursor,
         viewport: &Rectangle,
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        // Panning, or about to with the command key held: the plain arrow,
-        // not the I-beam over text.
-        if self.viewer.panning() || self.viewer.command() && cursor.is_over(*viewport) {
-            return mouse::Interaction::Idle;
+        let state = tree.state.downcast_ref::<State>();
+        // A closed hand while panning, an open one with the command key
+        // held, as a drag will pan.
+        if state.panning.unwrap_or(self.viewer.panning()) {
+            return mouse::Interaction::Grabbing;
+        }
+        if self.viewer.command() && cursor.is_over(*viewport) {
+            return mouse::Interaction::Grab;
         }
         let Some(position) = cursor.position_over(*viewport) else {
             return mouse::Interaction::None;
@@ -320,7 +427,10 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
             return interaction;
         }
         if self.viewer.link_at(x, y).is_some() {
-            mouse::Interaction::Idle
+            // A pointing hand over links, as in Preview and browsers. The
+            // vendored winit shows the arrow for `Pointer`, which iced's
+            // buttons ask for, and the pointing hand for `Alias`.
+            mouse::Interaction::Alias
         } else if self.viewer.is_over_text(x, y) {
             mouse::Interaction::Text
         } else {
@@ -659,6 +769,38 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                 renderer.draw_geometry(geometry);
             });
         });
+        // A link's peek, as a card over everything.
+        if let Some(rect) = peek_rect(viewer, bounds, viewport)
+            && let Some(image) = viewer.peek.as_ref().and_then(|peek| peek.image.clone())
+        {
+            let scheme = crate::ui::Scheme::of(theme);
+            renderer.with_layer(*viewport, |renderer| {
+                let pad = 6.0;
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle {
+                            x: rect.x - pad,
+                            y: rect.y - pad,
+                            width: rect.width + 2.0 * pad,
+                            height: rect.height + 2.0 * pad,
+                        },
+                        border: Border {
+                            color: scheme.outline_variant,
+                            width: 1.0,
+                            radius: 14.0.into(),
+                        },
+                        shadow: crate::ui::elevation::shadow(&scheme, 3),
+                        snap: false,
+                    },
+                    Background::Color(Color::WHITE),
+                );
+                renderer.draw_image(
+                    Image::new(image).filter_method(FilterMethod::Linear),
+                    rect,
+                    rect,
+                );
+            });
+        }
     }
 }
 
@@ -683,6 +825,33 @@ pub fn handle_interaction(handle: Handle) -> mouse::Interaction {
 /// its tiles are drawn pixel for pixel, so no edge falls between pixels
 /// and lets the shadow behind the page show. The scrollable draws the
 /// content moved by `viewport - bounds`, which the snapping must include.
+/// Where a link's peek shows: under the force-clicked point, or above it
+/// when there is no room below, kept inside the view.
+fn peek_rect(viewer: &PdfViewer, bounds: Rectangle, viewport: &Rectangle) -> Option<Rectangle> {
+    let peek = viewer.peek.as_ref()?;
+    peek.image.as_ref()?;
+    let (page_width, depth) = peek.size;
+    let width = crate::pdf::viewer::PEEK_WIDTH
+        .min(viewport.width - 24.0)
+        .max(80.0);
+    let height = width * depth / page_width.max(1.0);
+    let (x, y) = (bounds.x + peek.anchor.0, bounds.y + peek.anchor.1);
+    let left = (x - 40.0).clamp(
+        viewport.x + 12.0,
+        (viewport.x + viewport.width - width - 12.0).max(viewport.x),
+    );
+    let below = y + 16.0;
+    let top = if below + height <= viewport.y + viewport.height - 12.0 {
+        below
+    } else {
+        (y - 16.0 - height).max(viewport.y + 12.0)
+    };
+    Some(Rectangle::new(
+        iced::Point::new(left, top),
+        Size::new(width, height),
+    ))
+}
+
 fn snapped_page(
     bounds: Rectangle,
     viewport: &Rectangle,

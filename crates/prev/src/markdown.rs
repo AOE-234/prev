@@ -4,6 +4,7 @@
 
 mod code;
 mod find;
+mod links;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -545,7 +546,11 @@ impl MarkdownWindow {
             Action::ZoomIn => self.update(Message::ZoomIn),
             Action::ZoomOut => self.update(Message::ZoomOut),
             Action::ActualSize | Action::ZoomToFit => self.update(Message::ActualSize),
-            Action::Find => operation::focus(self.search_id.clone()),
+            // The search so far chosen, so typing replaces it.
+            Action::Find => Task::batch([
+                operation::focus(self.search_id.clone()),
+                operation::select_all(self.search_id.clone()),
+            ]),
             Action::FindNext => self.update(Message::NextMatch),
             Action::FindPrevious => self.update(Message::PreviousMatch),
             Action::Inspector => self.update(Message::ToggleInspector),
@@ -950,7 +955,7 @@ impl MarkdownWindow {
     fn document(&self, theme: &Theme) -> Element<'_, Message> {
         *self.theme.borrow_mut() = Some(theme.clone());
         let zoom = self.zoom();
-        let document = self.rendered(theme, &self.query, &self.found);
+        let document = links::pointing(self.rendered(theme, &self.query, &self.found));
         let top = 32.0 + component::floating_room(true);
         let width = if self.full_width {
             f32::INFINITY
@@ -1321,6 +1326,7 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::keyboard::{Key, Modifiers};
 
     #[test]
     fn local_targets_resolve_against_the_document() {
@@ -1356,5 +1362,107 @@ mod tests {
         let mut urls = Vec::new();
         image_urls(&items, &mut urls);
         assert_eq!(urls, ["a.png", "b.png", "c.svg"]);
+    }
+
+    #[test]
+    fn links_show_the_pointing_hand() {
+        use iced::advanced::clipboard;
+        use iced::{Event, Point, Size, mouse};
+        use iced_runtime::user_interface::{self, UserInterface};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("links.md");
+        std::fs::write(&path, "").unwrap();
+        let (mut window, _) = MarkdownWindow::open(path);
+        let _ = window.update(Message::Loaded(Ok(
+            "[a link to somewhere](https://example.org) and plain text after it\n".into(),
+        )));
+        let mut renderer = picture_renderer().unwrap();
+        let theme = Theme::Light;
+        let size = Size::new(800.0, 400.0);
+        let mut ui = UserInterface::build(
+            window.document(&theme),
+            size,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        // The pointer sweeps over the top of the page, where the text is.
+        let mut seen = Vec::new();
+        for y in (0..240).step_by(3) {
+            for x in (0..800).step_by(10) {
+                let position = Point::new(x as f32, y as f32);
+                let (state, _) = ui.update(
+                    &[Event::Mouse(mouse::Event::CursorMoved { position })],
+                    mouse::Cursor::Available(position),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+                if let user_interface::State::Updated {
+                    mouse_interaction, ..
+                } = state
+                {
+                    seen.push(mouse_interaction);
+                }
+            }
+        }
+        assert!(seen.contains(&mouse::Interaction::Alias), "{seen:?}");
+        assert!(
+            seen.contains(&mouse::Interaction::Text) || seen.contains(&mouse::Interaction::None)
+        );
+        assert!(!seen.contains(&mouse::Interaction::Pointer));
+    }
+
+    #[test]
+    fn find_chooses_the_search_so_far() {
+        use iced::advanced::clipboard;
+        use iced::futures::{StreamExt, executor::block_on};
+        use iced::keyboard::{self, key};
+        use iced::{Event, Size, mouse};
+        use iced_runtime::user_interface::{self, UserInterface};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "").unwrap();
+        let (mut window, _) = MarkdownWindow::open(path);
+        let _ = window.update(Message::Loaded(Ok("Some notes about insulin.\n".into())));
+        let _ = window.update(Message::SearchChanged("glucose".into()));
+        let mut renderer = picture_renderer().unwrap();
+        let theme = Theme::Light;
+        let task = window.shortcut(Action::Find).unwrap();
+        let mut ui = UserInterface::build(
+            window.view(&theme),
+            Size::new(900.0, 600.0),
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = block_on(stream.next()) {
+            if let iced_runtime::Action::Widget(mut operation) = action {
+                ui.operate(&renderer, operation.as_mut());
+                let _ = operation.finish();
+            }
+        }
+        let typed = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character("x".into()),
+            modified_key: Key::Character("x".into()),
+            physical_key: key::Physical::Code(key::Code::KeyX),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        });
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[typed],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::SearchChanged(query) if query == "x")),
+            "{messages:?}"
+        );
     }
 }

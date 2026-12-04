@@ -312,6 +312,11 @@ pub fn export_name(path: &Path, choice: &str) -> String {
     format!("{stem}.{}", format_extension(choice))
 }
 
+/// Writes `frame` to `target` in `format`, with the details (caption,
+/// keywords, location) of the file at `original`. The copy is made whole
+/// first and must read back as a picture of the same size; then it is
+/// written beside `target`, read back, and only then put in its place, so
+/// a copy that cannot be made leaves a file already at `target` as it was.
 pub fn export(
     original: &Path,
     frame: &Frame,
@@ -323,8 +328,34 @@ pub fn export(
         Ok(original) => encode::carry_metadata(&original, encoded),
         Err(_) => encoded,
     };
-    prev_store::atomic::write(target, &bytes)
+    check_picture(&bytes, format, frame)?;
+    prev_store::atomic::write_checked(target, &bytes)
         .map_err(|error| crate::fl!("export-failed", error = error.to_string()))
+}
+
+/// Whether `bytes`, written in `format`, read back as a picture the size
+/// of `frame`.
+fn check_picture(bytes: &[u8], format: SaveFormat, frame: &Frame) -> Result<(), String> {
+    let read_as = match format {
+        SaveFormat::Png => ImageFormat::Png,
+        SaveFormat::Jpeg { .. } => ImageFormat::Jpeg,
+        SaveFormat::WebP => ImageFormat::WebP,
+        SaveFormat::Tiff => ImageFormat::Tiff,
+        SaveFormat::Bmp => ImageFormat::Bmp,
+        SaveFormat::Tga => ImageFormat::Tga,
+        SaveFormat::Qoi => ImageFormat::Qoi,
+        SaveFormat::Pnm => ImageFormat::Pnm,
+        SaveFormat::OpenExr => ImageFormat::OpenExr,
+    };
+    let failed = |why: String| crate::fl!("export-failed", error = why);
+    let decoded =
+        prev_image::decode::decode(bytes, read_as).map_err(|error| failed(error.describe()))?;
+    if (decoded.width(), decoded.height()) != (frame.width, frame.height) {
+        return Err(failed(
+            "the copy did not come out the size of the picture".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Longest side, in points, of the page an image is marked up on, so

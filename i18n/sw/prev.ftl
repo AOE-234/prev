@@ -328,6 +328,12 @@ pages-export-stopped = kuhamisha kumesimama
 
 app-start-hint = Fungua au dondosha faili ya PDF, picha, SVG au Markdown.
 app-start-open = Fungua…
+app-start-recent = Za hivi karibuni
+app-start-show-all = Onyesha Zote
+app-start-recent-files = Faili za Hivi Karibuni
+app-start-search = Tafuta faili za hivi karibuni
+app-start-no-matches = Hakuna zinazolingana
+app-changed-while-opening = Faili hii ilibadilika ilipokuwa ikifunguliwa, kwa hiyo huenda isiwe faili iliyoonyeshwa na onyesho lake la awali.
 app-title-dev = { $title } (usanidi)
 app-viewer-missing = { $kind }: kitazamaji hiki bado hakijatengenezwa.
 app-cannot-open = prev haiwezi kufungua aina hii ya faili.
@@ -436,6 +442,8 @@ settings-auto-hide-note = Upau wa zana huelea juu ya hati na huteleza mbali waka
 settings-animations = Uhuishaji
 settings-animations-note = Pau na paneli zinazoteleza, vidirisha vinavyokua na vitufe vinavyodunda.
 settings-animations-reduced = Umezimwa wakati mfumo unaomba mwendo uliopunguzwa.
+settings-recent-previews = Onyesha onyesho la awali la faili za hivi karibuni
+settings-recent-previews-note = Picha ndogo ya kila PDF au picha ya hivi karibuni katika dirisha la kuanza, inayotengenezwa na msaidizi tofauti uliofungwa. Ikizimwa, safu zinaonyesha kigae cha aina yake na hakuna faili ya hivi karibuni inayosomwa.
 settings-corner-radius = Mviringo wa pembe
 settings-corner-radius-note = Kwa vidirisha na upau wa zana unaoelea.
 settings-corner-radius-value = pikseli { $radius }
@@ -693,6 +701,7 @@ menu-file = Faili
 menu-open = Fungua…
 menu-close = Funga Dirisha
 menu-export = Hamisha…
+menu-share = Shiriki
 menu-print = Chapisha…
 menu-edit = Hariri
 menu-undo = Tendua
@@ -864,3 +873,6 @@ assistant-problem-unreachable = prev haikuweza kufikia { $provider }. Angalia mu
 assistant-problem-refused = { $model } imekataa kujibu.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } haikujibu: { $message }
+
+pdf-look-up = Tafuta maana ya “{ $text }”
+pdf-open-link = Fungua kiungo

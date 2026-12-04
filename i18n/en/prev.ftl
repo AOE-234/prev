@@ -203,6 +203,13 @@ pdf-no-pages = The document has no pages.
 pdf-document-closed = the document closed
 pdf-keep-original-failed = could not keep the original version: { $error }
 pdf-save-failed = Could not save: { $error }
+pdf-save-unwritten = Some changes could not be saved to this file. To keep them, export a copy.
+pdf-unsaved-title = Close without saving your changes?
+pdf-unsaved-failed = prev could not save your latest changes to this file. Export a copy to keep them, or close without them.
+pdf-unsaved-discard = Close Without Saving
+pdf-unsaved-export = Export a Copy…
+pdf-save-stopped = prev could not save your latest changes to this file and will not try again, as that could damage it. They are still in this window: export a copy to keep them.
+image-unsaved-failed = prev could not save your latest changes to this image. Export a copy to keep them, or close without them.
 pdf-nothing-to-paste = There is nothing to paste.
 # Shown after an error prefix when pasting was interrupted.
 pdf-pasting-stopped = pasting stopped
@@ -392,6 +399,20 @@ pages-export-stopped = exporting stopped
 # Under the app name in a window with no file open.
 app-start-hint = Open or drop a PDF, image, SVG or Markdown file.
 app-start-open = Open…
+# The heading over the start window's recent files.
+app-start-recent = Recent
+# Opens the full list of recent files, in the start window.
+app-start-show-all = Show All
+# The title of the start window's full list of recent files.
+app-start-recent-files = Recent Files
+# The placeholder of that list's search field.
+app-start-search = Search recent files
+# Shown when no recent file matches the search.
+app-start-no-matches = No matches
+app-preview-stale = This file changed after its preview was made. Click it again to open it as it is now.
+app-changed-while-opening = This file or its folder changed while it was opening, so it may not match the preview you clicked. Check that it is the file you meant.
+app-still-saving = This window is still saving its changes, so it stayed open. Try again in a moment.
+app-share-still-saving = This file is still being saved, so it was not shared. Try again in a moment.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (dev)
 # $kind is one of the app-kind- names below.
@@ -524,6 +545,8 @@ settings-auto-hide-note = The toolbar floats over the document and slides away w
 settings-animations = Animations
 settings-animations-note = Sliding bars and panels, growing dialogs and springy buttons.
 settings-animations-reduced = Off while the system asks for reduced motion.
+settings-recent-previews = Show previews of recent files
+settings-recent-previews-note = A small picture of each recent PDF or image in the start window, made by a separate, locked-down helper. Off, rows show their type’s tile and no recent file is read.
 settings-corner-radius = Corner radius
 settings-corner-radius-note = For dialogs and the floating toolbar.
 # $radius is a whole number of pixels.
@@ -538,6 +561,7 @@ settings-storage-apply = Apply
 settings-storage-choose = Choose…
 # $file is where the settings file is.
 settings-storage-note = Files already kept at an old place stay there; move them over to keep using them. prev app settings are saved in { $file }.
+settings-previews-unknown = The saved preview setting could not be verified. { $error }
 settings-save-failed = Could not save settings: { $error }
 settings-no-location = No settings location: HOME is not set
 settings-full-path = Use a full path, such as ~/Documents/prev.
@@ -811,6 +835,7 @@ error-pdf-no-pages = no pages to extract
 error-pdf-crop-outside = the crop area is outside the page
 error-pdf-closed = document closed
 error-pdf-saved-unreadable = the saved document no longer opens
+error-pdf-writes-stopped-failed = an earlier save of this file failed, so prev does not try again: saving again could damage it. Your changes are still in this window; export a copy to keep them.
 error-image-read = cannot read the file: { $detail }
 error-image-invalid = the image is damaged or invalid: { $detail }
 # $library is a program name, such as libheif.
@@ -840,8 +865,11 @@ menu-show-all = Show All
 menu-quit = Quit prev
 menu-file = File
 menu-open = Open…
+menu-open-recent = Open Recent
+menu-clear-recent = Clear Menu
 menu-close = Close Window
 menu-export = Export…
+menu-share = Share
 menu-print = Print…
 menu-edit = Edit
 menu-undo = Undo
@@ -870,6 +898,8 @@ menu-exit-full-screen = Exit Full Screen
 menu-go = Go
 menu-next-page = Next Page
 menu-previous-page = Previous Page
+menu-back = Back
+menu-forward = Forward
 menu-go-to-page = Go to Page…
 menu-bookmark = Add Bookmark
 menu-tools = Tools
@@ -1015,3 +1045,6 @@ assistant-problem-unreachable = prev could not reach { $provider }. Check your c
 assistant-problem-refused = { $model } declined to answer.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } did not answer: { $message }
+
+pdf-look-up = Look Up “{ $text }”
+pdf-open-link = Open Link

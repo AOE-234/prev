@@ -1,5 +1,7 @@
 //! Image decoding, editing, metadata and export.
 
+#[cfg(target_os = "macos")]
+pub mod apple;
 pub mod decode;
 pub mod edit;
 pub mod encode;

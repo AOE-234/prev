@@ -39,6 +39,7 @@ pub struct Bench {
 
 /// Seconds of CPU used by this process so far. `/proc` reports clock ticks
 /// in USER_HZ, which is 100 on Linux.
+#[cfg(not(target_os = "macos"))]
 fn cpu_seconds() -> f64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     // Fields after the command name, which is in parentheses.
@@ -56,6 +57,16 @@ fn cpu_seconds() -> f64 {
     (ticks(11) + ticks(12)) / 100.0
 }
 
+/// Resident memory now and at its peak, in MB.
+#[cfg(not(target_os = "macos"))]
+fn memory_mb() -> (f64, f64) {
+    (
+        status_kib("VmRSS:") as f64 / 1024.0,
+        status_kib("VmHWM:") as f64 / 1024.0,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
 fn status_kib(key: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     status
@@ -63,6 +74,112 @@ fn status_kib(key: &str) -> u64 {
         .find_map(|line| line.strip_prefix(key))
         .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+fn cpu_seconds() -> f64 {
+    mac::cpu_seconds()
+}
+
+#[cfg(target_os = "macos")]
+fn memory_mb() -> (f64, f64) {
+    mac::memory_mb()
+}
+
+/// The same figures from the Mac's own calls: `getrusage` for CPU time and
+/// the peak, and the task's basic information for what is resident now.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod mac {
+    use std::ffi::c_int;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeVal {
+        seconds: i64,
+        microseconds: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Usage {
+        user: TimeVal,
+        system: TimeVal,
+        /// Bytes on macOS.
+        max_resident: i64,
+        rest: [i64; 13],
+    }
+
+    /// `mach_task_basic_info`, packed to 4 bytes as the system headers are.
+    #[repr(C, packed(4))]
+    #[derive(Default)]
+    struct TaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: [i32; 2],
+        system_time: [i32; 2],
+        policy: i32,
+        suspend_count: i32,
+    }
+
+    const RUSAGE_SELF: c_int = 0;
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+
+    unsafe extern "C" {
+        fn getrusage(who: c_int, usage: *mut Usage) -> c_int;
+        static mach_task_self_: u32;
+        fn task_info(task: u32, flavor: u32, info: *mut i32, count: *mut u32) -> c_int;
+    }
+
+    fn usage() -> Usage {
+        let mut usage = Usage::default();
+        // SAFETY: `usage` has the layout of `struct rusage` on 64-bit macOS.
+        unsafe { getrusage(RUSAGE_SELF, &mut usage) };
+        usage
+    }
+
+    pub fn cpu_seconds() -> f64 {
+        let usage = usage();
+        let seconds = |time: &TimeVal| time.seconds as f64 + f64::from(time.microseconds) / 1e6;
+        seconds(&usage.user) + seconds(&usage.system)
+    }
+
+    pub fn memory_mb() -> (f64, f64) {
+        let mut info = TaskBasicInfo::default();
+        let mut count = (std::mem::size_of::<TaskBasicInfo>() / 4) as u32;
+        // SAFETY: `info` is `count` 32-bit words, as the call expects for
+        // this flavour; `mach_task_self_` is this task's port.
+        let status = unsafe {
+            task_info(
+                mach_task_self_,
+                MACH_TASK_BASIC_INFO,
+                (&raw mut info).cast(),
+                &mut count,
+            )
+        };
+        let now = if status == 0 { info.resident_size } else { 0 };
+        let peak = usage().max_resident.max(0) as u64;
+        let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        (mb(now), mb(peak))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn reads_cpu_time_and_memory() {
+            let before = super::cpu_seconds();
+            let mut spin = 0u64;
+            let started = std::time::Instant::now();
+            while started.elapsed().as_millis() < 50 {
+                spin = std::hint::black_box(spin.wrapping_add(1));
+            }
+            assert!(super::cpu_seconds() > before);
+            let (now, peak) = super::memory_mb();
+            assert!(now > 1.0 && peak >= now * 0.5, "{now} MB now, {peak} MB peak");
+            assert!(now < 1024.0 * 1024.0);
+        }
+    }
 }
 
 fn percentile(sorted: &[f32], share: f64) -> f32 {
@@ -158,11 +275,10 @@ impl Bench {
                 self.idle_cpu.unwrap_or(0.0) * 100.0
             ),
             format!("active cpu: {:.0}% of one core", active_cpu * 100.0),
-            format!(
-                "memory: {:.0} MB resident now, {:.0} MB peak",
-                status_kib("VmRSS:") as f64 / 1024.0,
-                status_kib("VmHWM:") as f64 / 1024.0
-            ),
+            {
+                let (now, peak) = memory_mb();
+                format!("memory: {now:.0} MB resident now, {peak:.0} MB peak")
+            },
         ];
         for (name, phases) in [
             (

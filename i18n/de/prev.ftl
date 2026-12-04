@@ -390,6 +390,12 @@ pages-export-stopped = das Exportieren wurde abgebrochen
 # Under the app name in a window with no file open.
 app-start-hint = Öffnen Sie eine PDF-, Bild-, SVG- oder Markdown-Datei oder legen Sie sie hier ab.
 app-start-open = Öffnen …
+app-start-recent = Zuletzt verwendet
+app-start-show-all = Alle anzeigen
+app-start-recent-files = Zuletzt verwendete Dateien
+app-start-search = Zuletzt verwendete Dateien durchsuchen
+app-start-no-matches = Keine Treffer
+app-changed-while-opening = Diese Datei hat sich beim Öffnen geändert und ist daher vielleicht nicht die Datei, die ihre Vorschau zeigte.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (dev)
 # $kind is one of the app-kind- names below.
@@ -516,6 +522,8 @@ settings-auto-hide-note = Die Symbolleiste schwebt über dem Dokument und gleite
 settings-animations = Animationen
 settings-animations-note = Gleitende Leisten und Bereiche, wachsende Dialoge und federnde Schaltflächen.
 settings-animations-reduced = Aus, solange im System „Bewegung reduzieren“ aktiv ist.
+settings-recent-previews = Vorschauen zuletzt verwendeter Dateien zeigen
+settings-recent-previews-note = Ein kleines Bild jedes zuletzt verwendeten PDFs oder Bildes im Startfenster, erstellt von einem separaten, abgeschotteten Hilfsprozess. Aus: Die Zeilen zeigen die Kachel ihres Typs, und keine Datei wird gelesen.
 settings-corner-radius = Eckenradius
 settings-corner-radius-note = Für Dialoge und die schwebende Symbolleiste.
 # $radius is a whole number of pixels.
@@ -827,8 +835,11 @@ menu-show-all = Alle einblenden
 menu-quit = prev beenden
 menu-file = Ablage
 menu-open = Öffnen …
+menu-open-recent = Benutzte Dokumente
+menu-clear-recent = Einträge löschen
 menu-close = Fenster schließen
 menu-export = Exportieren …
+menu-share = Teilen
 menu-print = Drucken …
 menu-edit = Bearbeiten
 menu-undo = Widerrufen
@@ -1001,3 +1012,6 @@ assistant-problem-unreachable = prev konnte { $provider } nicht erreichen. Prüf
 assistant-problem-refused = { $model } hat eine Antwort abgelehnt.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } hat nicht geantwortet: { $message }
+
+pdf-look-up = „{ $text }“ nachschlagen
+pdf-open-link = Link öffnen

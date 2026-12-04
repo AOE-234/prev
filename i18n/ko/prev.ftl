@@ -382,6 +382,12 @@ pages-export-stopped = 내보내기가 중단됨
 # Under the app name in a window with no file open.
 app-start-hint = PDF, 이미지, SVG 또는 Markdown 파일을 열거나 여기에 놓으세요.
 app-start-open = 열기…
+app-start-recent = 최근 항목
+app-start-show-all = 모두 보기
+app-start-recent-files = 최근 파일
+app-start-search = 최근 파일 검색
+app-start-no-matches = 일치하는 항목 없음
+app-changed-while-opening = 이 파일은 여는 동안 바뀌었으므로 미리보기에 보이던 파일이 아닐 수 있습니다.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (개발)
 # $kind is one of the app-kind- names below.
@@ -508,6 +514,8 @@ settings-auto-hide-note = 도구 막대가 문서 위에 떠 있으며, 포인�
 settings-animations = 애니메이션
 settings-animations-note = 미끄러지는 막대와 패널, 커지는 대화상자, 튕기는 버튼.
 settings-animations-reduced = 시스템에서 동작 줄이기를 요청하는 동안에는 꺼집니다.
+settings-recent-previews = 최근 파일 미리보기 표시
+settings-recent-previews-note = 시작 창에 최근 PDF나 이미지마다 작은 그림을 보여 줍니다. 별도의 제한된 도우미가 만듭니다. 끄면 행에 종류별 타일만 표시되고 최근 파일을 읽지 않습니다.
 settings-corner-radius = 모서리 반경
 settings-corner-radius-note = 대화상자와 떠 있는 도구 막대에 적용됩니다.
 # $radius is a whole number of pixels.
@@ -818,8 +826,11 @@ menu-show-all = 모두 보기
 menu-quit = prev 종료
 menu-file = 파일
 menu-open = 열기…
+menu-open-recent = 최근 사용 열기
+menu-clear-recent = 메뉴 지우기
 menu-close = 윈도우 닫기
 menu-export = 내보내기…
+menu-share = 공유
 menu-print = 프린트…
 menu-edit = 편집
 menu-undo = 실행 취소
@@ -991,3 +1002,6 @@ assistant-problem-unreachable = prev가 { $provider }에 연결할 수 없습니
 assistant-problem-refused = { $model }이(가) 답변을 거절했습니다.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model }이(가) 응답하지 않았습니다: { $message }
+
+pdf-look-up = ‘{ $text }’ 찾아보기
+pdf-open-link = 링크 열기

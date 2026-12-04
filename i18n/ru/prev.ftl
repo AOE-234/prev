@@ -413,6 +413,12 @@ pages-export-stopped = экспорт прерван
 # Under the app name in a window with no file open.
 app-start-hint = Откройте или перетащите сюда документ PDF, изображение, рисунок SVG или файл Markdown.
 app-start-open = Открыть…
+app-start-recent = Недавние
+app-start-show-all = Показать все
+app-start-recent-files = Недавние файлы
+app-start-search = Поиск по недавним файлам
+app-start-no-matches = Ничего не найдено
+app-changed-while-opening = Этот файл изменился во время открытия, поэтому это может быть не тот файл, который показывала миниатюра.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (разработка)
 # $kind is one of the app-kind- names below.
@@ -544,6 +550,8 @@ settings-auto-hide-note = Панель инструментов располаг
 settings-animations = Анимация
 settings-animations-note = Выдвижные панели, раскрывающиеся окна и пружинящие кнопки.
 settings-animations-reduced = Отключена, пока в системе включено уменьшение движения.
+settings-recent-previews = Показывать миниатюры недавних файлов
+settings-recent-previews-note = Маленькое изображение каждого недавнего PDF или картинки в стартовом окне, которое делает отдельный изолированный помощник. Если выключено, строки показывают плитку своего типа и недавние файлы не читаются.
 settings-corner-radius = Радиус скругления
 settings-corner-radius-note = Для диалогов и плавающей панели инструментов.
 # $radius is a whole number of pixels.
@@ -858,8 +866,11 @@ menu-show-all = Показать все
 menu-quit = Завершить prev
 menu-file = Файл
 menu-open = Открыть…
+menu-open-recent = Открытие недавних
+menu-clear-recent = Очистить меню
 menu-close = Закрыть окно
 menu-export = Экспортировать…
+menu-share = Поделиться
 menu-print = Напечатать…
 menu-edit = Правка
 menu-undo = Отменить
@@ -1031,3 +1042,6 @@ assistant-problem-unreachable = prev не удалось связаться с �
 assistant-problem-refused = Модель { $model } отказалась отвечать.
 # $message is what the provider said, untranslated.
 assistant-problem-other = Модель { $model } не ответила: { $message }
+
+pdf-look-up = Найти «{ $text }» в словаре
+pdf-open-link = Открыть ссылку

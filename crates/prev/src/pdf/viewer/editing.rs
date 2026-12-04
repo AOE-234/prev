@@ -13,7 +13,7 @@ use prev_pdf::annotation::{
 };
 use prev_pdf::engine::{Bitmap, PageDisplay};
 use prev_pdf::geometry::{PixelRect, Point, Quad, Rect};
-use prev_pdf::worker::{Edit, Edited, PageMarkup, Ticket};
+use prev_pdf::worker::{Edit, Edited, Ticket};
 
 use super::{PdfMessage, PdfViewer, Request};
 use crate::i18n::Describe;
@@ -434,22 +434,39 @@ pub struct LoupeRender {
 }
 
 /// What to do once an edit is back from the document thread.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Sent {
-    page: usize,
-    /// Where the change went, for a removal token.
+    viewer: Ticket,
+    epoch: u64,
+    /// Where the change went, even if other changes have since been made.
     entry: Option<Entry>,
+    /// An undo or redo acts on a change that already happened.
+    replay: bool,
     select: Option<String>,
     open_text: bool,
+    /// The edit's number, in the order edits were sent; 0 for none.
+    order: u64,
 }
 
 impl Sent {
-    fn plain(page: usize) -> Self {
+    pub(super) fn plain(viewer: &PdfViewer) -> Self {
         Self {
-            page,
+            viewer: viewer.alive.clone(),
+            epoch: viewer.epoch,
             entry: None,
+            replay: false,
             select: None,
             open_text: false,
+            order: 0,
+        }
+    }
+
+    /// As sent, numbered `order`, for tests.
+    #[cfg(test)]
+    pub(super) fn numbered(viewer: &PdfViewer, order: u64) -> Self {
+        Self {
+            order,
+            ..Self::plain(viewer)
         }
     }
 }
@@ -1546,7 +1563,7 @@ impl PdfViewer {
         if value == field.value {
             return Task::none();
         }
-        self.edit.history.record(Change::Field {
+        let entry = self.edit.history.record(Change::Field {
             page,
             id: field.id,
             before: field.value.clone(),
@@ -1558,7 +1575,10 @@ impl PdfViewer {
                 id: field.id,
                 value,
             },
-            Sent::plain(page),
+            Sent {
+                entry: Some(entry),
+                ..Sent::plain(self)
+            },
         )
     }
 
@@ -1665,10 +1685,10 @@ impl PdfViewer {
             removed: None,
         });
         let sent = Sent {
-            page,
             entry: Some(entry),
             select: Some(annotation.id.clone()),
             open_text,
+            ..Sent::plain(self)
         };
         self.send(page, Edit::Add(annotation, content), sent)
     }
@@ -1684,7 +1704,7 @@ impl PdfViewer {
         if before == after && content_after.is_none() {
             return Task::none();
         }
-        self.edit.history.record(Change::Updated {
+        let entry = self.edit.history.record(Change::Updated {
             page,
             before: Box::new(before),
             after: Box::new(after.clone()),
@@ -1692,8 +1712,9 @@ impl PdfViewer {
             content_after: content_after.clone(),
         });
         let sent = Sent {
+            entry: Some(entry),
             select: Some(after.id.clone()),
-            ..Sent::plain(page)
+            ..Sent::plain(self)
         };
         self.send(page, Edit::Update(after, content_after), sent)
     }
@@ -1707,7 +1728,7 @@ impl PdfViewer {
         });
         let sent = Sent {
             entry: Some(entry),
-            ..Sent::plain(page)
+            ..Sent::plain(self)
         };
         self.send(page, Edit::Remove(id), sent)
     }
@@ -1718,7 +1739,8 @@ impl PdfViewer {
             Step::Annotation(page, edit) => {
                 let sent = Sent {
                     entry: Some(entry),
-                    ..Sent::plain(page)
+                    replay: true,
+                    ..Sent::plain(self)
                 };
                 self.send(page, *edit, sent)
             }
@@ -1726,9 +1748,11 @@ impl PdfViewer {
         }
     }
 
-    fn send(&mut self, page: usize, edit: Edit, sent: Sent) -> Task<PdfMessage> {
+    fn send(&mut self, page: usize, edit: Edit, mut sent: Sent) -> Task<PdfMessage> {
+        self.edits_sent += 1;
+        sent.order = self.edits_sent;
         let receiver = self.handle.edit(page, edit);
-        self.current(receiver, move |result| {
+        Task::perform(receiver, move |result| {
             let result = match result {
                 Ok(Ok(edited)) => Ok(edited),
                 Ok(Err(error)) => Err(error.describe()),
@@ -1743,9 +1767,15 @@ impl PdfViewer {
         sent: Sent,
         result: Result<Edited, String>,
     ) -> Task<PdfMessage> {
+        if !self.alive.is(&sent.viewer) {
+            return Task::none();
+        }
         let edited = match result {
             Ok(edited) => edited,
             Err(error) => {
+                if !sent.replay && let Some(entry) = sent.entry {
+                    self.edit.history.discard(entry);
+                }
                 self.requests.push(Request::Notice(crate::fl!(
                     "markup-change-failed",
                     error = error
@@ -1754,19 +1784,35 @@ impl PdfViewer {
             }
         };
         let page = edited.page;
-        let display = Arc::clone(&edited.display);
-        self.displays.insert(page, Arc::clone(&display));
-        *self.generations.entry(page).or_insert(0) += 1;
-        self.markup.insert(
-            page,
-            PageMarkup {
-                annotations: edited.annotations,
-                fields: edited.fields,
-            },
-        );
         if let (Some(token), Some(entry)) = (edited.removed, sent.entry) {
             self.edit.history.removed(entry, token);
         }
+        // The mutation belongs to this document even if the page has moved
+        // or a later edit is already shown. Only its snapshot can be stale.
+        self.requests.push(Request::Changed);
+        let shown = self.edits_shown.get(&page).copied().unwrap_or(0);
+        if sent.epoch != self.epoch || (sent.order != 0 && sent.order < shown) {
+            return Task::none();
+        }
+        self.edits_shown.insert(page, sent.order);
+        let snapshot = match edited.snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.requests.push(Request::Notice(crate::fl!(
+                    "markup-change-failed",
+                    error = error.describe()
+                )));
+                return Task::none();
+            }
+        };
+        let display = snapshot.display;
+        self.displays.insert(page, Arc::clone(&display));
+        *self.generations.entry(page).or_insert(0) += 1;
+        // The page's text is read again from the edited page, so a filled
+        // field or a typed note is selected and copied as it now reads.
+        self.texts.remove(&page);
+        self.texts_requested.remove(&page);
+        self.markup.insert(page, snapshot.markup);
         if let Some(id) = sent.select {
             self.edit.selected = Some((page, id.clone()));
             if sent.open_text
@@ -1783,7 +1829,6 @@ impl PdfViewer {
         {
             self.edit.selected = None;
         }
-        self.requests.push(Request::Changed);
         let preview = self.refresh_preview(page, &display);
         Task::batch([preview, self.schedule()])
     }

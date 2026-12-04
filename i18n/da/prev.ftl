@@ -390,6 +390,12 @@ pages-export-stopped = eksporten stoppede
 # Under the app name in a window with no file open.
 app-start-hint = Åbn eller slip en PDF-, billed-, SVG- eller Markdown-fil.
 app-start-open = Åbn…
+app-start-recent = Seneste
+app-start-show-all = Vis alle
+app-start-recent-files = Seneste filer
+app-start-search = Søg i seneste filer
+app-start-no-matches = Ingen resultater
+app-changed-while-opening = Filen ændrede sig, mens den blev åbnet, så det er måske ikke den fil, forhåndsvisningen viste.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (udvikling)
 # $kind is one of the app-kind- names below.
@@ -516,6 +522,8 @@ settings-auto-hide-note = Værktøjslinjen svæver over dokumentet og glider væ
 settings-animations = Animationer
 settings-animations-note = Glidende linjer og paneler, voksende dialoger og fjedrende knapper.
 settings-animations-reduced = Slået fra, mens systemet beder om reduceret bevægelse.
+settings-recent-previews = Vis forhåndsvisninger af seneste filer
+settings-recent-previews-note = Et lille billede af hver seneste PDF eller billede i startvinduet, lavet af en separat, låst hjælper. Slået fra viser rækkerne deres types felt, og ingen seneste fil bliver læst.
 settings-corner-radius = Hjørneradius
 settings-corner-radius-note = Til dialoger og den svævende værktøjslinje.
 # $radius is a whole number of pixels.
@@ -827,8 +835,11 @@ menu-show-all = Vis alle
 menu-quit = Slut prev
 menu-file = Arkiv
 menu-open = Åbn…
+menu-open-recent = Åbn seneste
+menu-clear-recent = Ryd menu
 menu-close = Luk vindue
 menu-export = Eksporter…
+menu-share = Del
 menu-print = Udskriv…
 menu-edit = Rediger
 menu-undo = Fortryd
@@ -1001,3 +1012,6 @@ assistant-problem-unreachable = prev kunne ikke nå { $provider }. Tjek din forb
 assistant-problem-refused = { $model } afslog at svare.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } svarede ikke: { $message }
+
+pdf-look-up = Slå “{ $text }” op
+pdf-open-link = Åbn link

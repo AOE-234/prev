@@ -144,6 +144,21 @@ impl TextLayout {
         })
     }
 
+    /// The word right under `point`, with its first character's quad,
+    /// for Look Up: nothing between words or off the text.
+    pub fn word_at(&self, point: Point) -> Option<(String, Quad)> {
+        if !self.is_over_text(point) {
+            return None;
+        }
+        let selection = self.select_word(point)?;
+        let chars = &self.lines[selection.start.line].chars;
+        let word = chars[selection.start.offset..selection.end.offset]
+            .iter()
+            .map(|char| char.character)
+            .collect();
+        Some((word, chars[selection.start.offset].quad))
+    }
+
     /// The whole line under `point`, for triple-click.
     pub fn select_line(&self, point: Point) -> Option<Selection> {
         let line = self.nearest_line(point)?;

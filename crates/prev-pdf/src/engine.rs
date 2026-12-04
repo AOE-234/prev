@@ -27,6 +27,18 @@ pub enum Error {
     SavedUnreadable,
     /// Writing the file failed.
     Write(String),
+    /// The document is no longer written to its file, for the reason
+    /// given; it can still be exported.
+    WritesStopped(WriteStop),
+}
+
+/// Why a document is no longer written to its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStop {
+    /// A write of it failed, or what it would have written did not open
+    /// as it should. The engine counts a save as made once it has the
+    /// bytes, so a later save would build on bytes the file never got.
+    Failed,
 }
 
 impl std::fmt::Display for Error {
@@ -43,6 +55,9 @@ impl std::fmt::Display for Error {
             Self::Closed => formatter.write_str("document closed"),
             Self::SavedUnreadable => formatter.write_str("the saved document no longer opens"),
             Self::Write(message) => formatter.write_str(message),
+            Self::WritesStopped(WriteStop::Failed) => {
+                formatter.write_str("an earlier save failed, so the file is not written again")
+            }
         }
     }
 }
@@ -54,6 +69,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Creates documents. Shared between threads.
 pub trait Engine: Send + Sync + 'static {
     fn open(&self, path: &Path) -> Result<Box<dyn Document>>;
+    /// Opens a document from its bytes, as a check of what a save would
+    /// write.
+    fn open_bytes(&self, bytes: &[u8]) -> Result<Box<dyn Document>>;
 }
 
 /// An open document. Not `Send`: it lives on its document thread.
@@ -104,6 +122,9 @@ pub trait Document {
     fn fields(&self, page: usize) -> Result<Vec<Field>>;
     fn set_field(&mut self, page: usize, id: i32, value: &str) -> Result<()>;
     fn has_changes(&self) -> bool;
+    /// Whether the engine had to rebuild the file's structure to open it,
+    /// as for a damaged file. Asked of a document just opened.
+    fn was_repaired(&self) -> bool;
     /// The document with its changes, appended to the original file when
     /// possible so earlier signatures and revisions stay intact. After
     /// redaction it is always rewritten whole, so nothing removed survives
@@ -152,6 +173,12 @@ pub trait Document {
     /// dropped, streams compressed, optionally encrypted and with images
     /// made smaller.
     fn export(&mut self, options: &ExportOptions) -> Result<Vec<u8>>;
+
+    /// The whole document as it is open, every edit included, written as
+    /// a new document apart from it, unprotected: what its catalog
+    /// reaches, with its pages, forms and layers and which of them show.
+    /// The open document is only read, so its own saves are as before.
+    fn copy_whole(&self) -> Result<Vec<u8>>;
 }
 
 /// A document's information entries, empty when absent.

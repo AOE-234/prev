@@ -390,6 +390,12 @@ pages-export-stopped = exporteren is gestopt
 # Under the app name in a window with no file open.
 app-start-hint = Open of sleep een PDF, afbeelding, SVG- of Markdown-bestand hierheen.
 app-start-open = Openen…
+app-start-recent = Recent
+app-start-show-all = Toon alles
+app-start-recent-files = Recente bestanden
+app-start-search = Zoek in recente bestanden
+app-start-no-matches = Geen resultaten
+app-changed-while-opening = Dit bestand is tijdens het openen gewijzigd en is dus misschien niet het bestand dat de voorvertoning liet zien.
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title } (dev)
 # $kind is one of the app-kind- names below.
@@ -519,6 +525,8 @@ settings-auto-hide-note = De knoppenbalk zweeft boven het document en schuift we
 settings-animations = Animaties
 settings-animations-note = Schuivende balken en panelen, groeiende dialoogvensters en verende knoppen.
 settings-animations-reduced = Uit zolang het systeem om minder beweging vraagt.
+settings-recent-previews = Voorvertoningen van recente bestanden tonen
+settings-recent-previews-note = Een klein plaatje van elke recente pdf of afbeelding in het startvenster, gemaakt door een aparte, afgeschermde helper. Uit tonen de rijen de tegel van hun soort en wordt geen recent bestand gelezen.
 settings-corner-radius = Hoekradius
 settings-corner-radius-note = Voor dialoogvensters en de zwevende knoppenbalk.
 # $radius is a whole number of pixels.
@@ -830,8 +838,11 @@ menu-show-all = Toon alles
 menu-quit = Stop prev
 menu-file = Archief
 menu-open = Open…
+menu-open-recent = Open recente bestanden
+menu-clear-recent = Wis menu
 menu-close = Sluit venster
 menu-export = Exporteer…
+menu-share = Deel
 menu-print = Druk af…
 menu-edit = Wijzig
 menu-undo = Herstel
@@ -1004,3 +1015,6 @@ assistant-problem-unreachable = prev kon { $provider } niet bereiken. Controleer
 assistant-problem-refused = { $model } weigerde te antwoorden.
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } heeft niet geantwoord: { $message }
+
+pdf-look-up = Zoek ‘{ $text }’ op
+pdf-open-link = Open link

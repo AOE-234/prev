@@ -1,0 +1,19 @@
+# Settings for a build tuned for an Apple M5 Pro Mac. Used
+# only when passed with the `macbook` profile:
+#
+#   PREV_PRODUCTION=1 cargo build --profile macbook --config packaging/macos/macbook.toml \
+#       --locked --offline -p prev
+#
+# The program lands in target/macbook/prev. It needs an M5 or later and
+# will not start on M1 to M4 Macs; the usual release build is unchanged.
+
+# Rust code for this chip.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m5"]
+
+# The C libraries built with the app (MuPDF and those inside it) for this
+# chip too: the `cc` crate passes these on, and MuPDF's build adds them
+# to its own flags.
+[env]
+CFLAGS_aarch64_apple_darwin = "-mcpu=apple-m5"
+CXXFLAGS_aarch64_apple_darwin = "-mcpu=apple-m5"

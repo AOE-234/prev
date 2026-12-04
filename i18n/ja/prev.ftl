@@ -363,6 +363,12 @@ pages-export-stopped = 書き出しが中断されました
 # Under the app name in a window with no file open.
 app-start-hint = PDF、画像、SVG、Markdownファイルを開くか、ドロップしてください。
 app-start-open = 開く…
+app-start-recent = 最近使った項目
+app-start-show-all = すべて表示
+app-start-recent-files = 最近使ったファイル
+app-start-search = 最近使ったファイルを検索
+app-start-no-matches = 一致する項目はありません
+app-changed-while-opening = このファイルは開いている間に変更されたため、プレビューに表示されていたファイルではない可能性があります。
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title }（開発版）
 # $kind is one of the app-kind- names below.
@@ -489,6 +495,8 @@ settings-auto-hide-note = ツールバーは書類の上に浮かび、ポイン
 settings-animations = アニメーション
 settings-animations-note = バーやパネルのスライド、ダイアログの拡大、弾むボタン。
 settings-animations-reduced = システムで動きを減らす設定がオンのあいだはオフになります。
+settings-recent-previews = 最近使ったファイルのプレビューを表示
+settings-recent-previews-note = スタートウインドウに、最近使った PDF や画像の小さな画像を表示します。別の制限付きヘルパーが作成します。オフのときは種類のタイルだけを表示し、最近使ったファイルは読み込みません。
 settings-corner-radius = 角の半径
 settings-corner-radius-note = ダイアログとフローティングツールバーに適用されます。
 # $radius is a whole number of pixels.
@@ -797,8 +805,11 @@ menu-show-all = すべてを表示
 menu-quit = prevを終了
 menu-file = ファイル
 menu-open = 開く…
+menu-open-recent = 最近使った項目を開く
+menu-clear-recent = メニューを消去
 menu-close = ウインドウを閉じる
 menu-export = 書き出す…
+menu-share = 共有
 menu-print = プリント…
 menu-edit = 編集
 menu-undo = 取り消す
@@ -970,3 +981,6 @@ assistant-problem-unreachable = prevは{ $provider }に接続できませんで�
 assistant-problem-refused = { $model }は回答を断りました。
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model }から応答がありませんでした：{ $message }
+
+pdf-look-up = 「{ $text }」を調べる
+pdf-open-link = リンクを開く

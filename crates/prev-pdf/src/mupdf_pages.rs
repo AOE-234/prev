@@ -269,6 +269,18 @@ fn copy_annotations(
     keep: &dyn Fn(&PdfObject) -> bool,
 ) -> Result<()> {
     let mut map = document.new_graft_map().map_err(engine_error)?;
+    copy_annotations_mapped(document, &mut map, source, pairs, keep)
+}
+
+/// The same, through `map`, so what the annotations share with what was
+/// copied through it before (a layer, say) leads to that one copy.
+fn copy_annotations_mapped(
+    document: &mut PdfDocument,
+    map: &mut mupdf::pdf::PdfGraftMap,
+    source: &PdfDocument,
+    pairs: &[(usize, usize)],
+    keep: &dyn Fn(&PdfObject) -> bool,
+) -> Result<()> {
     // Top-level fields, and the copies of every field by source number.
     let mut fields = Vec::new();
     let mut fields_copied = HashMap::new();
@@ -296,19 +308,14 @@ fn copy_annotations(
             {
                 continue;
             }
-            let mut dict = copy_dict(
-                document,
-                &mut map,
-                &annot,
-                &[b"P", b"Parent", b"Popup", b"IRT"],
-            )?;
+            let mut dict = copy_dict(document, map, &annot, &[b"P", b"Parent", b"Popup", b"IRT"])?;
             dict.dict_put("P", target_page.try_clone().map_err(engine_error)?)
                 .map_err(engine_error)?;
             let reference = document.add_object(&dict).map_err(engine_error)?;
             if subtype == b"Widget" {
                 attach_field(
                     document,
-                    &mut map,
+                    map,
                     &annot,
                     &reference,
                     &mut fields_copied,
@@ -396,12 +403,114 @@ pub fn select_pages(bytes: &[u8], pages: &[usize]) -> Result<Vec<u8>> {
     extract_pages(&document, pages)
 }
 
+/// The whole document as it is open, every edit included, as a new
+/// document: everything its catalog and information dictionary reach is
+/// copied across, with its pages, forms, layers and the settings for
+/// which layers show; unprotected. `document` is only read.
+pub(crate) fn copy_whole(document: &PdfDocument) -> Result<Vec<u8>> {
+    let source = document.trailer().map_err(engine_error)?;
+    let root = source
+        .get_dict("Root")
+        .map_err(engine_error)?
+        .ok_or_else(|| Error::Engine("the document has no catalog".into()))?;
+    let info = source.get_dict("Info").map_err(engine_error)?;
+    let copy = PdfDocument::new();
+    // One map for everything, so an object reached twice is copied once
+    // and every reference to it (a layer named by a page and by the
+    // layer settings, say) leads to that one copy.
+    let mut map = copy.new_graft_map().map_err(engine_error)?;
+    let root = map.graft_object(&root).map_err(engine_error)?;
+    let info = info
+        .map(|info| map.graft_object(&info))
+        .transpose()
+        .map_err(engine_error)?;
+    drop(map);
+    let mut trailer = copy.trailer().map_err(engine_error)?;
+    trailer.dict_put("Root", root).map_err(engine_error)?;
+    if let Some(info) = info {
+        trailer.dict_put("Info", info).map_err(engine_error)?;
+    }
+    write(&copy, rewrite_options())
+}
+
+/// Whether the document has optional content, layers a viewer can show
+/// or hide, with settings for which show.
+fn has_layers(document: &PdfDocument) -> Result<bool> {
+    Ok(document
+        .catalog()
+        .map_err(engine_error)?
+        .get_dict("OCProperties")
+        .map_err(engine_error)?
+        .is_some())
+}
+
+/// What MuPDF copies of a page when it copies one into another
+/// document: never anything that leads to other pages.
+const PAGE_KEYS: [&str; 9] = [
+    "Contents",
+    "Resources",
+    "MediaBox",
+    "CropBox",
+    "BleedBox",
+    "TrimBox",
+    "ArtBox",
+    "Rotate",
+    "UserUnit",
+];
+
+/// `pages` of a document with layers, in that order, a page as often as
+/// it is named, copied as MuPDF copies pages but through one map, with
+/// the layer settings through the same map: a layer a page or annotation
+/// names is then the very layer the settings hide or show. MuPDF's own
+/// page copying uses a map for each page, and leaves the settings behind,
+/// so a layer hidden on screen would show.
+fn extract_with_layers(document: &PdfDocument, pages: &[usize]) -> Result<Vec<u8>> {
+    let mut extracted = PdfDocument::new();
+    let mut map = extracted.new_graft_map().map_err(engine_error)?;
+    for (to, &from) in pages.iter().enumerate() {
+        let source = document.find_page(from as i32).map_err(engine_error)?;
+        let mut page = extracted.new_dict().map_err(engine_error)?;
+        page.dict_put("Type", PdfObject::new_name("Page").map_err(engine_error)?)
+            .map_err(engine_error)?;
+        for key in PAGE_KEYS {
+            if let Some(value) = source.get_dict_inheritable(key).map_err(engine_error)? {
+                page.dict_put(key, map.graft_object(&value).map_err(engine_error)?)
+                    .map_err(engine_error)?;
+            }
+        }
+        let page = extracted.add_object(&page).map_err(engine_error)?;
+        extracted
+            .insert_page(to as i32, &page)
+            .map_err(engine_error)?;
+    }
+    if let Some(layers) = document
+        .catalog()
+        .map_err(engine_error)?
+        .get_dict("OCProperties")
+        .map_err(engine_error)?
+    {
+        let layers = map.graft_object(&layers).map_err(engine_error)?;
+        extracted
+            .catalog()
+            .map_err(engine_error)?
+            .dict_put("OCProperties", layers)
+            .map_err(engine_error)?;
+    }
+    let pairs: Vec<(usize, usize)> = pages.iter().copied().zip(0..).collect();
+    copy_annotations_mapped(&mut extracted, &mut map, document, &pairs, &|_| true)?;
+    drop(map);
+    write(&extracted, rewrite_options())
+}
+
 pub(crate) fn extract_pages(document: &PdfDocument, pages: &[usize]) -> Result<Vec<u8>> {
     if pages.is_empty() {
         return Err(Error::NoPages);
     }
     for page in pages {
         check_page(document, *page)?;
+    }
+    if has_layers(document)? {
+        return extract_with_layers(document, pages);
     }
     let mut extracted = PdfDocument::new();
     extracted

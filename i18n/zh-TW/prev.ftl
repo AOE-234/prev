@@ -363,6 +363,12 @@ pages-export-stopped = 輸出已中斷
 # Under the app name in a window with no file open.
 app-start-hint = 開啟或拖入 PDF、影像、SVG 或 Markdown 檔案。
 app-start-open = 開啟…
+app-start-recent = 最近使用
+app-start-show-all = 顯示全部
+app-start-recent-files = 最近使用的檔案
+app-start-search = 搜尋最近使用的檔案
+app-start-no-matches = 沒有相符項目
+app-changed-while-opening = 此檔案在開啟過程中有所變更，因此可能不是其預覽所顯示的檔案。
 # A window title in a development build; $title is the usual title.
 app-title-dev = { $title }（開發版）
 # $kind is one of the app-kind- names below.
@@ -489,6 +495,8 @@ settings-auto-hide-note = 工具列會浮在文件上方，指標移到視窗外
 settings-animations = 動畫
 settings-animations-note = 滑動的列與面板、展開的對話框和有彈性的按鈕。
 settings-animations-reduced = 系統要求減少動態效果時會關閉。
+settings-recent-previews = 顯示最近檔案的預覽
+settings-recent-previews-note = 在開始視窗中為每個最近的 PDF 或影像顯示一張小圖，由獨立的受限輔助程序製作。關閉時，各列只顯示其類型的圖塊，不讀取任何最近檔案。
 settings-corner-radius = 圓角半徑
 settings-corner-radius-note = 用於對話框和浮動工具列。
 # $radius is a whole number of pixels.
@@ -797,8 +805,11 @@ menu-show-all = 顯示全部
 menu-quit = 結束 prev
 menu-file = 檔案
 menu-open = 打開…
+menu-open-recent = 打開最近使用過的檔案
+menu-clear-recent = 清除選單
 menu-close = 關閉視窗
 menu-export = 輸出…
+menu-share = 分享
 menu-print = 列印…
 menu-edit = 編輯
 menu-undo = 還原
@@ -970,3 +981,6 @@ assistant-problem-unreachable = prev 無法連線到 { $provider }。請檢查�
 assistant-problem-refused = { $model } 拒絕回答。
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } 未回答：{ $message }
+
+pdf-look-up = 查詢「{ $text }」
+pdf-open-link = 打開連結

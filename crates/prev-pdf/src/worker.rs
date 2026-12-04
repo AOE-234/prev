@@ -15,7 +15,7 @@ use futures_channel::{mpsc as stream, oneshot};
 use crate::annotation::{Annotation, Field, Removed, StampContent};
 use crate::engine::{
     Bitmap, CropBox, Document, Engine, Error, ExportOptions, Lifted, Link, Metadata, OutlineItem,
-    PageDisplay, RemovedPage, Result,
+    PageDisplay, RemovedPage, Result, WriteStop,
 };
 use crate::geometry::{PixelRect, Quad, Rect, Size};
 use crate::text::TextLayout;
@@ -38,6 +38,11 @@ impl Ticket {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+
+    /// Whether `other` is this ticket or a clone of it.
+    pub fn is(&self, other: &Ticket) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -107,6 +112,25 @@ impl RenderPool {
     /// Whether no job is waiting for a worker.
     pub fn is_idle_queue(&self) -> bool {
         self.queue.lock().unwrap().is_empty()
+    }
+
+    /// Moves the jobs of `ticket` still waiting for a worker up to
+    /// `priority`, if that runs them sooner, keeping their place among
+    /// jobs of the same priority. Returns whether any was still waiting;
+    /// a job already started or finished is left as it is.
+    pub fn raise(&self, ticket: &Ticket, priority: u32) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if !queue.iter().any(|queued| queued.ticket.is(ticket)) {
+            return false;
+        }
+        let mut jobs = std::mem::take(&mut *queue).into_vec();
+        for queued in &mut jobs {
+            if queued.ticket.is(ticket) {
+                queued.priority = queued.priority.min(priority);
+            }
+        }
+        *queue = BinaryHeap::from(jobs);
+        true
     }
 
     fn run(&self) {
@@ -213,15 +237,20 @@ pub enum Edit {
     SetField { id: i32, value: String },
 }
 
-/// A page after an edit: everything the UI shows of it, rebuilt.
+/// An applied edit. Its undo data survives even if reading back the page fails.
 #[derive(Clone)]
 pub struct Edited {
     pub page: usize,
-    pub display: Arc<dyn PageDisplay>,
-    pub annotations: Vec<Annotation>,
-    pub fields: Vec<Field>,
+    pub snapshot: Result<EditedPage>,
     /// Set when the edit removed an annotation, to undo it with.
     pub removed: Option<Removed>,
+}
+
+/// The display and interaction data read together after an edit.
+#[derive(Clone)]
+pub struct EditedPage {
+    pub display: Arc<dyn PageDisplay>,
+    pub markup: PageMarkup,
 }
 
 impl std::fmt::Debug for Edited {
@@ -318,6 +347,7 @@ enum Request {
     AnnotationLayer(usize, oneshot::Sender<Result<Arc<dyn PageDisplay>>>),
     Metadata(oneshot::Sender<Metadata>),
     Export(ExportOptions, Writer, oneshot::Sender<Result<()>>),
+    PrintCopy(oneshot::Sender<Result<Vec<u8>>>),
     Authenticate(String, oneshot::Sender<Result<Option<DocumentInfo>>>),
     Display(usize, oneshot::Sender<Result<Arc<dyn PageDisplay>>>),
     Links(usize, oneshot::Sender<Result<Vec<Link>>>),
@@ -419,6 +449,12 @@ impl DocumentHandle {
     /// Saves every edit so far: `write` puts the bytes in place, then the
     /// document is opened again from its file, so later saves build on
     /// what is on disk.
+    ///
+    /// The bytes are first opened as a document of their own, and `write`
+    /// is not called unless that document has every page and asks for the
+    /// same password. Once a save has failed no later save writes: each
+    /// answers [`Error::WritesStopped`]. The edits stay in the open
+    /// document, for exporting.
     pub fn save(&self, write: Writer) -> oneshot::Receiver<Result<()>> {
         self.request(|sender| Request::Save(write, sender))
     }
@@ -462,8 +498,22 @@ impl DocumentHandle {
     }
 
     /// Writes the document, rewritten with `options`, through `write`.
+    ///
+    /// The export is made from a second document, so the open one keeps
+    /// its file's password and structure for later saves: the open one
+    /// copied whole, every edit included, or the pages chosen copied out.
+    /// `write` is not called unless the export opens as a document of its
+    /// own, with the password chosen (or none), and every page.
     pub fn export(&self, options: ExportOptions, write: Writer) -> oneshot::Receiver<Result<()>> {
         self.request(|sender| Request::Export(options, write, sender))
+    }
+
+    /// The document as it is open, every edit asked before included, as a
+    /// new unprotected PDF of all its pages, for printing: its layers show
+    /// and hide as they do on screen, and pages taken out are not in it.
+    /// The open document is only read.
+    pub fn print_copy(&self) -> oneshot::Receiver<Result<Vec<u8>>> {
+        self.request(Request::PrintCopy)
     }
 
     /// Streams matches page by page from the first page. Cancelling the
@@ -496,6 +546,10 @@ struct DocumentThread {
     displays: HashMap<usize, Arc<dyn PageDisplay>>,
     recent: VecDeque<usize>,
     search: Option<ActiveSearch>,
+    /// An edit was made since the document was read or last written.
+    edited: bool,
+    /// Set for good once the document must not write its file again.
+    stopped: Option<WriteStop>,
 }
 
 impl DocumentThread {
@@ -508,6 +562,8 @@ impl DocumentThread {
             displays: HashMap::new(),
             recent: VecDeque::new(),
             search: None,
+            edited: false,
+            stopped: None,
         }
     }
 
@@ -567,16 +623,15 @@ impl DocumentThread {
         // The cached display shows the page as it was.
         self.displays.remove(&page);
         self.recent.retain(|recent| *recent != page);
-        let display = self.display(page)?;
-        let PageMarkup {
-            annotations,
-            fields,
-        } = self.markup(page)?;
+        let snapshot = self.display(page).and_then(|display| {
+            Ok(EditedPage {
+                display,
+                markup: self.markup(page)?,
+            })
+        });
         Ok(Edited {
             page,
-            display,
-            annotations,
-            fields,
+            snapshot,
             removed,
         })
     }
@@ -584,11 +639,44 @@ impl DocumentThread {
     /// MuPDF's incremental saves assume the output is appended to the file
     /// it opened, so after writing, reopen from that file.
     fn save(&mut self, write: Writer) -> Result<()> {
+        if let Some(stop) = self.stopped {
+            // With nothing since the file was read or last written, there
+            // is nothing to lose; otherwise the edits are only here.
+            return match self.edited {
+                true => Err(Error::WritesStopped(stop)),
+                false => Ok(()),
+            };
+        }
         if !self.document.has_changes() {
+            self.edited = false;
             return Ok(());
         }
+        let result = self.save_checked(write);
+        if result.is_err() {
+            // MuPDF counts the save as made once it has produced the
+            // bytes: its record of the file's last cross-reference table
+            // now points into bytes the file may never have got, and a
+            // later save would write a file that refers to itself in a
+            // loop and opens with no pages. So no later save writes.
+            self.stopped = Some(WriteStop::Failed);
+        }
+        result
+    }
+
+    fn save_checked(&mut self, write: Writer) -> Result<()> {
+        let pages = self.document.page_count()?;
         let bytes = self.document.save()?;
-        write(&bytes).map_err(Error::Write)?;
+        let checked = self.check(&bytes, pages)?;
+        if let Err(error) = write(&bytes) {
+            // The document read from the bytes holds every edit and
+            // agrees with itself, unlike the one MuPDF counts as saved,
+            // so exporting it later is sound.
+            self.document = checked;
+            self.displays.clear();
+            self.recent.clear();
+            return Err(Error::Write(error));
+        }
+        drop(checked);
         let mut reopened = self.engine.open(&self.path)?;
         if let Some(password) = &self.password
             && !reopened.authenticate(password)
@@ -596,7 +684,26 @@ impl DocumentThread {
             return Err(Error::SavedUnreadable);
         }
         self.document = reopened;
+        self.edited = false;
         Ok(())
+    }
+
+    /// The document `bytes` hold, if it opens without repair, asks for the
+    /// password this one was unlocked with (or for none, as this one), and
+    /// has `pages` pages.
+    fn check(&self, bytes: &[u8], pages: usize) -> Result<Box<dyn Document>> {
+        let mut copy = self
+            .engine
+            .open_bytes(bytes)
+            .map_err(|_| Error::SavedUnreadable)?;
+        let unlocked = match &self.password {
+            Some(password) => copy.needs_password() && copy.authenticate(password),
+            None => !copy.needs_password(),
+        };
+        if !unlocked || copy.page_count().ok() != Some(pages) || copy.was_repaired() {
+            return Err(Error::SavedUnreadable);
+        }
+        Ok(copy)
     }
 
     fn page_edit(&mut self, edit: PageEdit) -> Result<Restructured> {
@@ -677,8 +784,70 @@ impl DocumentThread {
     }
 
     fn export(&mut self, options: &ExportOptions, write: Writer) -> Result<()> {
-        let bytes = self.document.export(options)?;
+        let pages = match &options.pages {
+            Some(pages) => pages.len(),
+            None => self.document.page_count()?,
+        };
+        // Chosen pages are copied into a new document; the open one is
+        // only read. A whole-document export rewrites the document it is
+        // given, changing its structure and encryption, after which a save
+        // of it would damage its file and could give it the copy's
+        // password; so it is given a copy of the open one, never the open
+        // one itself.
+        let bytes = match options.pages {
+            Some(_) => self.document.export(options)?,
+            None => self.copy_whole()?.1.export(options)?,
+        };
+        self.check_export(&bytes, options, pages)?;
         write(&bytes).map_err(Error::Engine)
+    }
+
+    /// Whether an export's `bytes` open as a document of their own,
+    /// without repair, asking for the password chosen for it (or for
+    /// none), with `pages` pages.
+    fn check_export(&self, bytes: &[u8], options: &ExportOptions, pages: usize) -> Result<()> {
+        let failed = || Error::Engine("the copy did not come out as it should".into());
+        let mut copy = self.engine.open_bytes(bytes).map_err(|_| failed())?;
+        let unlocked = match options.password.as_deref().filter(|p| !p.is_empty()) {
+            Some(password) => copy.needs_password() && copy.authenticate(password),
+            None => !copy.needs_password(),
+        };
+        if !unlocked || copy.page_count().ok() != Some(pages) || copy.was_repaired() {
+            return Err(failed());
+        }
+        Ok(())
+    }
+
+    /// The open document copied whole into a new one, every edit
+    /// included, unprotected, and that copy read back: it must open
+    /// without a password and have every page. The open document is only
+    /// read.
+    fn copy_whole(&self) -> Result<(Vec<u8>, Box<dyn Document>)> {
+        let pages = self.document.page_count()?;
+        let bytes = self.document.copy_whole()?;
+        let copy = self.engine.open_bytes(&bytes)?;
+        if copy.needs_password() || copy.page_count()? != pages {
+            return Err(Error::Engine(
+                "the copy of the document did not come out whole".into(),
+            ));
+        }
+        Ok((bytes, copy))
+    }
+
+    /// Every page of the open document, as they are now, copied page by
+    /// page into a new unprotected document, for printing: what the
+    /// document's catalog points to beyond its pages (bookmarks to pages
+    /// taken out, say) is left behind.
+    fn print_copy(&self) -> Result<Vec<u8>> {
+        let pages: Vec<usize> = (0..self.document.page_count()?).collect();
+        let bytes = self.document.extract_pages(&pages)?;
+        let copy = self.engine.open_bytes(&bytes)?;
+        if copy.needs_password() || copy.page_count()? != pages.len() {
+            return Err(Error::Engine(
+                "the copy for printing did not come out whole".into(),
+            ));
+        }
+        Ok(bytes)
     }
 
     fn run(&mut self, requests: mpsc::Receiver<Request>) {
@@ -740,12 +909,14 @@ impl DocumentThread {
                 let _ = reply.send(result);
             }
             Request::Edit(page, edit, reply) => {
+                self.edited = true;
                 let _ = reply.send(self.edit(page, *edit));
             }
             Request::Save(write, reply) => {
                 let _ = reply.send(self.save(write));
             }
             Request::Pages(edit, reply) => {
+                self.edited = true;
                 let _ = reply.send(self.page_edit(edit));
             }
             Request::Metadata(reply) => {
@@ -765,6 +936,9 @@ impl DocumentThread {
             }
             Request::Export(options, write, reply) => {
                 let _ = reply.send(self.export(&options, write));
+            }
+            Request::PrintCopy(reply) => {
+                let _ = reply.send(self.print_copy());
             }
             Request::Search {
                 needle,

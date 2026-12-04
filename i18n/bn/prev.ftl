@@ -324,6 +324,12 @@ pages-export-stopped = রপ্তানি থেমে গেছে
 
 app-start-hint = একটি PDF, ছবি, SVG বা Markdown ফাইল খুলুন অথবা এখানে ছেড়ে দিন।
 app-start-open = খুলুন…
+app-start-recent = সাম্প্রতিক
+app-start-show-all = সব দেখান
+app-start-recent-files = সাম্প্রতিক ফাইল
+app-start-search = সাম্প্রতিক ফাইল খুঁজুন
+app-start-no-matches = কোনো মিল নেই
+app-changed-while-opening = খোলার সময় এই ফাইলটি বদলে গেছে, তাই এটি হয়তো সেই ফাইল নয় যা এর প্রিভিউতে দেখা গিয়েছিল।
 app-title-dev = { $title } (ডেভেলপমেন্ট)
 app-viewer-missing = { $kind }: এই ভিউয়ার এখনও তৈরি হয়নি।
 app-cannot-open = prev এই ধরনের ফাইল খুলতে পারে না।
@@ -432,6 +438,8 @@ settings-auto-hide-note = টুলবার নথির উপরে ভেস
 settings-animations = অ্যানিমেশন
 settings-animations-note = সরে যাওয়া বার ও প্যানেল, বড় হয়ে ওঠা ডায়ালগ এবং লাফিয়ে ওঠা বোতাম।
 settings-animations-reduced = সিস্টেম কম গতি চাইলে বন্ধ থাকে।
+settings-recent-previews = সাম্প্রতিক ফাইলের প্রিভিউ দেখান
+settings-recent-previews-note = শুরুর উইন্ডোতে প্রতিটি সাম্প্রতিক PDF বা ছবির একটি ছোট ছবি, যা একটি আলাদা, সীমাবদ্ধ সহায়ক তৈরি করে। বন্ধ থাকলে সারিগুলো তাদের ধরনের টাইল দেখায় এবং কোনো সাম্প্রতিক ফাইল পড়া হয় না।
 settings-corner-radius = কোণের ব্যাসার্ধ
 settings-corner-radius-note = ডায়ালগ ও ভাসমান টুলবারের জন্য।
 settings-corner-radius-value = { $radius } px
@@ -689,6 +697,7 @@ menu-file = ফাইল
 menu-open = খুলুন…
 menu-close = উইন্ডো বন্ধ করুন
 menu-export = রপ্তানি করুন…
+menu-share = শেয়ার করুন
 menu-print = প্রিন্ট করুন…
 menu-edit = সম্পাদনা
 menu-undo = পূর্বাবস্থায় ফেরান
@@ -860,3 +869,6 @@ assistant-problem-unreachable = prev { $provider }-এ পৌঁছাতে প
 assistant-problem-refused = { $model } উত্তর দিতে অস্বীকার করেছে।
 # $message is what the provider said, untranslated.
 assistant-problem-other = { $model } উত্তর দেয়নি: { $message }
+
+pdf-look-up = “{ $text }” এর অর্থ দেখুন
+pdf-open-link = লিংক খুলুন

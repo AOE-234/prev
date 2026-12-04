@@ -75,7 +75,7 @@ pub struct ExportDialog {
     dpi: f32,
     quality: u8,
     /// Only the pages selected in the sidebar.
-    selected_only: bool,
+    pub(super) selected_only: bool,
     reduce: bool,
     /// Annotations and form fields drawn into the pages for good.
     flatten: bool,
@@ -111,6 +111,13 @@ impl PdfWindow {
         match &mut self.state {
             State::Ready(viewer) => Some(viewer),
             _ => None,
+        }
+    }
+
+    /// Gives back tile memory over the window's share.
+    pub fn fit_tile_memory(&mut self) {
+        if let Some(viewer) = self.viewer_mut() {
+            viewer.fit_tile_memory();
         }
     }
 
@@ -613,13 +620,19 @@ impl PdfWindow {
         let Some(export) = self.export_dialog.take() else {
             return Task::none();
         };
-        let State::Ready(viewer) = &self.state else {
-            return Task::none();
-        };
         if target == self.path {
             self.notice = Some(crate::fl!("pages-export-same-file"));
             return Task::none();
         }
+        // Edits the file lacks go in first: the document thread takes the
+        // save before the export, so the file and the copy both hold them.
+        // Text being typed goes into the document even when the file is
+        // not written, so the copy holds it.
+        let save = self.save_everything();
+        let original = self.path.clone();
+        let State::Ready(viewer) = &self.state else {
+            return save;
+        };
         let pages = if export.selected_only {
             viewer.target_pages()
         } else {
@@ -631,6 +644,9 @@ impl PdfWindow {
             .unwrap_or_default();
         self.notice = Some(crate::fl!("pages-export-exporting", name = name.as_str()));
         if export.format == Format::Pdf {
+            if !export.selected_only {
+                self.exported_unwritten = true;
+            }
             let options = ExportOptions {
                 password: export.encrypt.then(|| export.password.clone()),
                 reduce: export.reduce.then_some(Reduce::DEFAULT),
@@ -641,24 +657,30 @@ impl PdfWindow {
             let receiver = viewer.handle.export(
                 options,
                 Box::new(move |bytes| {
-                    prev_store::atomic::write(&destination, bytes)
+                    // The open file by another name (a link, or another
+                    // name for its folder) is still the open file.
+                    if crate::saving::same_file(&destination, &original) {
+                        return Err(crate::fl!("pages-export-same-file"));
+                    }
+                    prev_store::atomic::write_checked(&destination, bytes)
                         .map_err(|error| error.to_string())
                 }),
             );
-            return Task::perform(receiver, move |result| {
+            let exported = Task::perform(receiver, move |result| {
                 Message::Export(ExportMessage::Done(
                     flatten(result)
                         .map(|()| crate::fl!("pages-export-done", name = name.as_str()))
                         .map_err(|error| error.describe()),
                 ))
             });
+            return Task::batch([save, exported]);
         }
         let displays: Vec<_> = pages
             .iter()
             .map(|page| viewer.handle.display(*page))
             .collect();
         let (format, dpi, quality) = (export.format, export.dpi, export.quality);
-        Task::perform(
+        let exported = Task::perform(
             async move {
                 let mut rendered: Vec<Arc<dyn PageDisplay>> = Vec::new();
                 for display in displays {
@@ -676,7 +698,8 @@ impl PdfWindow {
                     },
                 )))
             },
-        )
+        );
+        Task::batch([save, exported])
     }
 
     pub(super) fn export_dialog_view<'a>(

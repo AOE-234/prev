@@ -55,6 +55,26 @@ impl Area {
             && other.y < self.bottom()
     }
 
+    fn visible_height(&self, view: &Area) -> f32 {
+        if self.intersects(view) {
+            (self.bottom().min(view.bottom()) - self.y.max(view.y)).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn meaningfully_visible(&self, view: &Area) -> bool {
+        self.height > 0.0
+            && view.height > 0.0
+            && self.visible_height(view) >= 0.5 * self.height.min(view.height)
+    }
+
+    pub(super) fn moved_from(&self, previous: &Area) -> bool {
+        // iced reports rounded logical pixels. An echo of our own scroll
+        // request should leave the chosen page alone.
+        (self.x - previous.x.round()).abs() >= 0.75 || (self.y - previous.y.round()).abs() >= 0.75
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
     }
@@ -230,10 +250,58 @@ impl Layout {
         visible
     }
 
-    /// The page whose area contains the view's vertical centre, or the
-    /// nearest visible one: the page shown in the page counter.
+    /// In the middle of a long document the reading line is the centre of
+    /// the viewport. Near either end it travels to the document edge.
+    fn reading_line(&self, view: &Area) -> f32 {
+        let range = (self.content.height - view.height).max(0.0);
+        let top = view.y.clamp(0.0, range);
+        let half = view.height / 2.0;
+        let offset = if range == 0.0 {
+            half
+        } else if range < view.height {
+            view.height * (top / range)
+        } else if top < half {
+            top
+        } else if range - top < half {
+            view.height - (range - top)
+        } else {
+            half
+        };
+        top + offset
+    }
+
     pub fn current_page(&self, view: &Area) -> Option<usize> {
-        self.visible_pages(view).first().copied()
+        let line = self.reading_line(view);
+        let fits = self.content.height <= view.height;
+        let mut best = None;
+        let mut best_rank = None;
+        for (index, area) in self.pages.iter().enumerate() {
+            let Some(area) = area else { continue };
+            let visible = area.visible_height(view);
+            if visible == 0.0 {
+                continue;
+            }
+            let meaningful = area.meaningfully_visible(view);
+            // When scrolling is impossible, keep the installed nearest-centre
+            // ranking. In gaps while scrolling, use the nearer paper edge.
+            let distance = if fits {
+                (area.y + area.height / 2.0 - line).abs()
+            } else {
+                (area.y - line).max(line - area.bottom()).max(0.0)
+            };
+            // Maximise visibility only when no sheet qualifies. Strict
+            // comparison retains document order at an exact tie.
+            let rank = (
+                meaningful,
+                if meaningful { 0.0 } else { visible },
+                -distance,
+            );
+            if best_rank.is_none_or(|prior| rank > prior) {
+                best_rank = Some(rank);
+                best = Some(index);
+            }
+        }
+        best
     }
 
     /// A document-space point to a page and a point on it, in page points.
@@ -337,6 +405,115 @@ mod tests {
 
     const LETTER: Size = Size::new(612.0, 792.0);
     const LANDSCAPE: Size = Size::new(792.0, 612.0);
+
+    #[test]
+    fn round_three_reading_line_sweeps_mixed_packets() {
+        let view = Area {
+            width: 900.0,
+            height: 616.0,
+            ..Area::default()
+        };
+        for heights in [
+            &[1800, 200][..],
+            &[200, 1800],
+            &[1800, 85, 65],
+            &[240, 240],
+            &[350, 400],
+            &[85, 85],
+        ] {
+            let sizes: Vec<_> = heights
+                .iter()
+                .map(|h| Size::new(600.0, *h as f32))
+                .collect();
+            let layout = layout(
+                ViewMode::Continuous,
+                &sizes,
+                0,
+                1.0,
+                Size::new(view.width, view.height),
+            );
+            let range = layout.content.height - view.height;
+            if range == 0.0 {
+                assert_eq!(
+                    layout.current_page(&view),
+                    layout.visible_pages(&view).first().copied()
+                );
+                continue;
+            }
+            let mut last_line = -1.0;
+            let mut visited = Vec::new();
+            for y in 0..=range.ceil() as usize {
+                let v = Area {
+                    y: (y as f32).min(range),
+                    ..view
+                };
+                let line = layout.reading_line(&v);
+                assert!(line > last_line, "{heights:?} at {y}");
+                last_line = line;
+                let page = layout.current_page(&v).unwrap();
+                if visited.last() != Some(&page) {
+                    assert!(visited.last().is_none_or(|last| *last < page));
+                    visited.push(page);
+                }
+                let paper = layout.page_area(page).unwrap();
+                if !paper.meaningfully_visible(&v) {
+                    assert!(
+                        layout
+                            .pages
+                            .iter()
+                            .flatten()
+                            .all(|other| !other.meaningfully_visible(&v)
+                                && other.visible_height(&v) <= paper.visible_height(&v))
+                    );
+                }
+            }
+            assert_eq!(layout.reading_line(&view), 0.0);
+            assert!((last_line - layout.content.height).abs() < 0.001);
+            assert_eq!(visited, (0..heights.len()).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn round_three_visibility_and_motion_boundaries() {
+        let view = Area {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        for (height, threshold) in [(40.0, 20.0), (100.0, 50.0), (160.0, 50.0)] {
+            for (delta, meaningful) in [(-0.01, false), (0.0, true), (0.01, true)] {
+                let overlap = threshold + delta;
+                for y in [view.bottom() - overlap, overlap - height] {
+                    let page = Area { y, height, ..view };
+                    assert_eq!(page.meaningfully_visible(&view), meaningful);
+                }
+            }
+        }
+        assert!(!Area { x: 100.0, ..view }.meaningfully_visible(&view));
+        let requested = Area {
+            x: 20.67,
+            y: 813.33,
+            ..view
+        };
+        for (dx, dy, moved) in [
+            (0.0, 0.0, false),
+            (0.74, 0.74, false),
+            (0.75, 0.0, true),
+            (0.0, -0.75, true),
+            (0.0, 1.0, true),
+        ] {
+            assert_eq!(
+                Area {
+                    x: 21.0 + dx,
+                    y: 813.0 + dy,
+                    ..view
+                }
+                .moved_from(&requested),
+                moved
+            );
+        }
+    }
 
     #[test]
     fn continuous_stacks_and_centres_pages() {

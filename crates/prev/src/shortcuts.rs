@@ -44,6 +44,9 @@ pub enum Action {
     PreviousPage,
     FirstPage,
     LastPage,
+    /// Back to where the view was before a jump, as in Preview.
+    Back,
+    Forward,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +104,8 @@ const TABLE: &[(u8, Chord, Action)] = &[
     (ALT, Chord::Named(Named::ArrowUp), Action::PreviousPage),
     (NONE, Chord::Named(Named::Home), Action::FirstPage),
     (NONE, Chord::Named(Named::End), Action::LastPage),
+    (CTRL, Chord::Character("["), Action::Back),
+    (CTRL, Chord::Character("]"), Action::Forward),
 ];
 
 /// Each action's name in the `[keys]` table of the settings file. Escape
@@ -141,6 +146,8 @@ pub const NAMES: &[(Action, &str)] = &[
     (Action::Export, "export"),
     (Action::NextPage, "next-page"),
     (Action::PreviousPage, "previous-page"),
+    (Action::Back, "back"),
+    (Action::Forward, "forward"),
     (Action::FirstPage, "first-page"),
     (Action::LastPage, "last-page"),
 ];

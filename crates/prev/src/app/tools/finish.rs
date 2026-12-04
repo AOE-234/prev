@@ -399,7 +399,19 @@ fn export(app: &mut Prev, input: Export, answer: &Answer) -> Task<Message> {
             };
             let handle = viewer.handle.clone();
             let answer = answer.clone();
+            // Edits the file lacks go in first: the document thread takes
+            // the save before the export, so the file and the copy both
+            // hold them.
+            let save = app.with_pdf(id, pdf_window::PdfWindow::save_everything);
+            // As the window's own Export: never over the open file, by
+            // whatever name.
+            let original = app.pdf_mut(id).map(|pdf| pdf.path().to_path_buf());
             if format == Format::Pdf {
+                if pages.is_none()
+                    && let Some(pdf) = app.pdf_mut(id)
+                {
+                    pdf.note_whole_export();
+                }
                 let options = ExportOptions {
                     password: input.password.filter(|password| !password.is_empty()),
                     reduce: (input.reduce == Some(true)).then_some(Reduce::DEFAULT),
@@ -410,11 +422,16 @@ fn export(app: &mut Prev, input: Export, answer: &Answer) -> Task<Message> {
                 let receiver = handle.export(
                     options,
                     Box::new(move |bytes| {
-                        prev_store::atomic::write(&destination, bytes)
+                        if let Some(original) = &original
+                            && prev::saving::same_file(&destination, original)
+                        {
+                            return Err("That is the open file; export to a new one.".into());
+                        }
+                        prev_store::atomic::write_checked(&destination, bytes)
                             .map_err(|error| error.to_string())
                     }),
                 );
-                return answer.clone().later(Task::perform(
+                let exported = answer.clone().later(Task::perform(
                     async move {
                         flatten(receiver.await).map_err(failed)?;
                         Ok(Output::Json(
@@ -423,10 +440,11 @@ fn export(app: &mut Prev, input: Export, answer: &Answer) -> Task<Message> {
                     },
                     |result| result,
                 ));
+                return Task::batch([save, exported]);
             }
             let pages = pages.unwrap_or_else(|| (0..count).collect());
             let dpi = input.dpi.unwrap_or(150.0).clamp(72.0, 600.0);
-            answer.clone().later(Task::perform(
+            let exported = answer.clone().later(Task::perform(
                 async move {
                     let mut displays: Vec<Arc<dyn PageDisplay>> = Vec::new();
                     for page in pages {
@@ -444,7 +462,8 @@ fn export(app: &mut Prev, input: Export, answer: &Answer) -> Task<Message> {
                     Ok(Output::Json(json!({ "files": files })))
                 },
                 |result| result,
-            ))
+            ));
+            Task::batch([save, exported])
         }
         Shown::Image(images) => {
             let scaled = input
@@ -571,6 +590,7 @@ fn print(app: &mut Prev, input: Print, answer: &Answer) -> Task<Message> {
         copies,
         printer: input.printer,
     };
+    let mut commit = Task::none();
     let printed: iced::futures::future::BoxFuture<'static, Result<prev::portal::Sent, String>> =
         match shown {
             Shown::Pdf(viewer) => {
@@ -586,32 +606,25 @@ fn print(app: &mut Prev, input: Print, answer: &Answer) -> Task<Message> {
                             .map(|name| name.to_string_lossy().into_owned())
                     })
                     .unwrap_or_default();
-                // The document as it is open, edits not yet saved and all.
-                let written = Arc::new(std::sync::Mutex::new(None));
-                let slot = Arc::clone(&written);
-                let receiver = viewer.handle.export(
-                    ExportOptions {
-                        password: None,
-                        reduce: None,
-                        pages: Some(sheets),
-                        flatten: false,
-                    },
-                    Box::new(move |bytes| {
-                        *slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(bytes.to_vec());
-                        Ok(())
-                    }),
-                );
+                // As the window's own Print: the document as it is open,
+                // text being typed and edits not yet saved included, its
+                // layers shown and hidden as on screen.
+                let count = viewer.page_count();
+                let handle = viewer.handle.clone();
+                commit = app.with_pdf(id, pdf_window::PdfWindow::commit_typing);
+                let receiver = handle.print_copy();
                 Box::pin(async move {
-                    flatten(receiver.await).map_err(|error| error.to_string())?;
-                    let bytes = written
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                        .ok_or("the document did not export")?;
-                    prev::print::send_pdf(bytes, title, job.printer).await
+                    let bytes = flatten(receiver.await).map_err(|error| error.to_string())?;
+                    editor::spawn(move || {
+                        if sheets.iter().copied().eq(0..count) {
+                            return Ok(bytes);
+                        }
+                        prev_pdf::select_pages(&bytes, &sheets).map_err(|error| error.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(prev::fl!("print-stopped")))
+                    .map(|bytes| prev::print::send_pdf(bytes, title, job.printer))?
+                    .await
                 })
             }
             Shown::Image(images) => {
@@ -638,7 +651,7 @@ fn print(app: &mut Prev, input: Print, answer: &Answer) -> Task<Message> {
                 );
             }
         };
-    answer.clone().later(Task::perform(
+    let printing = answer.clone().later(Task::perform(
         async move {
             let sent = printed.await.map_err(failed)?;
             Ok(Output::Json(json!({
@@ -649,7 +662,8 @@ fn print(app: &mut Prev, input: Print, answer: &Answer) -> Task<Message> {
             })))
         },
         |result| result,
-    ))
+    ));
+    Task::batch([commit, printing])
 }
 
 fn list_printers(_: &mut Prev, _: Nothing, answer: &Answer) -> Task<Message> {

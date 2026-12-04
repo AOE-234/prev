@@ -117,7 +117,10 @@ impl Prev {
             SettingsTab::Agents => self.agent_settings(),
             SettingsTab::Storage => self.storage_settings(),
         };
-        if let Some(error) = &self.settings_error {
+        for error in [&self.settings_error, &self.recent_previews_error]
+            .into_iter()
+            .flatten()
+        {
             content = content.push(ui::aligned(
                 ui::styled(error, Type::BodyMedium).style(style::error_text),
             ));
@@ -240,6 +243,14 @@ impl Prev {
         } else {
             prev::fl!("settings-animations-reduced")
         };
+        let recent_previews = cfg!(target_os = "macos").then(|| {
+            switch_row(
+                prev::fl!("settings-recent-previews"),
+                prev::fl!("settings-recent-previews-note"),
+                self.recent_previews,
+                Message::RecentPreviewsToggled,
+            )
+        });
         column![
             component::connected(vec![
                 choice(
@@ -279,6 +290,8 @@ impl Prev {
                 self.settings.animations,
                 Message::AnimationsToggled,
             ),
+            // Only macOS lists recent files in the start window.
+            recent_previews.unwrap_or_else(|| Element::from(space())),
             slider_row(
                 prev::fl!("settings-corner-radius"),
                 prev::fl!("settings-corner-radius-note"),

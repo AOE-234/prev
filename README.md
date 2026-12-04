@@ -2,6 +2,12 @@
 
 # prev
 
+This development branch is the source snapshot of the latest installed
+personal build as of 2026-12-03. It includes macOS reader and editing
+changes and a warm interface theme. Known save, export and sharing
+limitations remain. The prev source remains available under
+[AGPL-3.0-or-later](LICENSE).
+
 A fast, open source document and image viewer for Linux, Windows and
 macOS, similar to macOS Preview. Built in Rust with [iced](https://iced.rs) and
 [MuPDF](https://mupdf.com), at home on Wayland desktops such as Hyprland.
