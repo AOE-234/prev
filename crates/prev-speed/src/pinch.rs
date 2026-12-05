@@ -184,14 +184,26 @@ pub fn run(path: &Path, threads: usize, swings: usize) {
     let mut upload_mb = Vec::new();
     let mut previous: HashSet<Id> = HashSet::new();
     let anchor = (VIEW.0 / 2.0, VIEW.1 / 2.0);
+    // A slow pinch: the fingers move only every this many frames, as when
+    // they pause between small moves. 1, the default, moves every frame.
+    let hold: usize = std::env::var("PINCH_HOLD_FRAMES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+        .max(1);
     let started = Instant::now();
-    for frame in 0..swings * STEPS_EACH_WAY * 2 {
+    for frame in 0..swings * STEPS_EACH_WAY * 2 * hold {
         let deadline = started + FRAME * (frame as u32 + 1);
-        let inward = (frame / STEPS_EACH_WAY).is_multiple_of(2);
+        let step = frame / hold;
+        let inward = (step / STEPS_EACH_WAY).is_multiple_of(2);
         let factor = if inward { STEP } else { 1.0 / STEP };
         let mut interface = Duration::ZERO;
         let begun = Instant::now();
-        let task = viewer.update(PdfMessage::Zoom(Zoom::By { factor, anchor }));
+        let task = if frame % hold == 0 {
+            viewer.update(PdfMessage::Zoom(Zoom::By { factor, anchor }))
+        } else {
+            iced::Task::none()
+        };
         let _ = viewer.take_requests();
         let zoom = begun.elapsed();
         interface += zoom;

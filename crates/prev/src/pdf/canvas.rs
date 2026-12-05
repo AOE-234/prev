@@ -2,6 +2,8 @@
 //! viewer messages. Sized to the whole document; meant to sit inside a
 //! scrollable, and only draws what the scrollable shows.
 
+#[cfg(target_os = "macos")]
+use super::viewer::HandDrag;
 use iced::advanced::image::{FilterMethod, Image};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse::click::{self, Click};
@@ -217,6 +219,14 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         let to_document = |point: iced::Point| (point.x - bounds.x, point.y - bounds.y);
         // The viewer's copy is a message behind: a press and its release
         // that come together would otherwise leave a pan going.
+        #[cfg(target_os = "macos")]
+        if self.viewer.hand_drag.get() == HandDrag::Interrupted
+            || (self.viewer.hand_drag.get() == HandDrag::Held && (!self.viewer.hand_active() || matches!(event, Event::Window(window::Event::Unfocused) | Event::Mouse(mouse::Event::CursorLeft)))) {
+            self.viewer.hand_drag.set(HandDrag::Idle);
+            state.pan_from = None;
+            state.panning = Some(false);
+            shell.publish((self.on_message)(PdfMessage::Panning(false)));
+        }
         let panning = state.panning.unwrap_or(self.viewer.panning());
         let pointer = state.pointer;
         match event {
@@ -268,6 +278,13 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         }
         if self.viewer.peek.is_some() {
             match event {
+                // Hand can dismiss an open link preview, but its left press
+                // still belongs to the page pan below and cannot navigate.
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                    if self.viewer.hand_active() =>
+                {
+                    shell.publish((self.on_message)(PdfMessage::Unpeek));
+                }
                 // A click in the peek goes there, one elsewhere closes it.
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => {
                     let inside = peek_rect(self.viewer, bounds, viewport)
@@ -314,9 +331,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
             // would select text instead, and one straight after it came up
             // would pan.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                if state.command.unwrap_or(self.viewer.command()) =>
+                if self.viewer.hand_active() || state.command.unwrap_or(self.viewer.command()) =>
             {
                 if cursor.position_over(*viewport).is_some() {
+                    #[cfg(target_os = "macos")]
+                    self.viewer.hand_drag.set(if self.viewer.hand_active() { HandDrag::Held } else { HandDrag::Idle });
                     state.pan_from = pointer;
                     state.panning = Some(true);
                     shell.publish((self.on_message)(PdfMessage::Panning(true)));
@@ -334,6 +353,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if panning => {
+                #[cfg(target_os = "macos")]
+                self.viewer.hand_drag.set(HandDrag::Idle);
                 state.pan_from = None;
                 state.panning = Some(false);
                 shell.publish((self.on_message)(PdfMessage::Panning(false)));
@@ -415,7 +436,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
         if state.panning.unwrap_or(self.viewer.panning()) {
             return mouse::Interaction::Grabbing;
         }
-        if self.viewer.command() && cursor.is_over(*viewport) {
+        if (self.viewer.command() || self.viewer.hand_active()) && cursor.is_over(*viewport) {
             return mouse::Interaction::Grab;
         }
         let Some(position) = cursor.position_over(*viewport) else {
@@ -550,6 +571,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
                         ),
                     );
                     if rect.intersects(viewport) {
+                        prev_frame_timing::tile(handle.id());
                         renderer.draw_image(
                             Image::new(handle.clone()).filter_method(FilterMethod::Linear),
                             rect,
@@ -560,6 +582,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for PageCanvas<'_, Message>
             }
             for (rect, handle) in tiles {
                 if let Some(handle) = handle {
+                    prev_frame_timing::tile(handle.id());
                     renderer.draw_image(
                         Image::new(handle.clone()).filter_method(FilterMethod::Linear),
                         rect,

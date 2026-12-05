@@ -51,16 +51,12 @@ release).
 patch to that version, or drop the vendored copy if upstream has an
 equivalent drag API.
 
-## scramble-ui, iced_graphics and iced_widget
+## iced_graphics and iced_widget
 
-The personal build includes [scramble-ui](https://github.com/scrambletools/scramble-ui)
-from upstream revision `710393266c16d17f3af468f2f3cd27f5d7c97d9c`, with
-warm-theme changes in `src/button.rs`, `src/scheme.rs` and `src/style.rs`.
-The copy in `scramble-ui/` retains its MIT and Apache-2.0 license texts
-and font notices. The MIT-licensed iced copies there retain their
-upstream right-to-left input and pick-list patches, documented in
-[scramble-ui/vendor/PATCHES.md](scramble-ui/vendor/PATCHES.md). The root
-manifest uses those copies and prev's existing winit copy.
+Patched for right to left text input and pick lists; the copies now live
+in [scramble-ui](https://github.com/scrambletools/scramble-ui), with their
+notes in its `vendor/PATCHES.md`. The root `Cargo.toml` patches both from
+the same scramble-ui commit prev depends on, so they move together.
 
 ## winit 0.30.13
 
@@ -152,8 +148,34 @@ keeps to itself:
   which prev takes it, for Look Up and the peek at where a link goes.
   iced drops winit's pressure events.
 
+- `src/platform_impl/macos/view/display_link.rs` and
+  `src/platform/macos/pacing.rs` add a display link for the active PDF or
+  photo view. On macOS 14 and later AppKit follows the view to its current
+  screen. The window delegate updates the preferred rate when the screen
+  changes. Losing focus, becoming hidden or miniaturized, closing, app
+  deactivation and the one-second inactivity timeout invalidate the link.
+- `src/event.rs`, `view.rs`, `app_state.rs` and `src/platform/macos.rs`
+  deliver ordered wheel and pinch samples to Iced. Each sample keeps its
+  original delta, units, gesture and momentum phases, and cursor anchor.
+  The Command-wheel compatibility events travel with their source pinch.
+  Real key and mouse events, native menu commands and the drag hook flush
+  pending movement before handling the new input. The presence of
+  `PREV_DISABLE_FRAME_PACING` keeps ordinary event-driven redraws.
+
 The full diff is `winit.patch` (`diff -ruN` of `src/` and `Cargo.toml`
 against the crates.io release).
 
 **Updating:** when iced moves to a newer winit, re-apply the patch to that
 version, or drop the copy if winit comes to expose both.
+
+## iced_winit and iced_wgpu 0.14
+
+The vendored Iced shell consumes a window's accumulated input on its display
+callback and reports the resulting viewport before a command can act. Each
+tick requests one presentation. Other windows retain their widget caches
+until they need them. Low-level tile completions can join the pending update
+for their own window. Unrelated commands retain ordinary dispatch.
+
+The recorder hooks in both crates measure CPU submission and actual PDF tile
+uploads. Its v2 columns add input totals and the display link's timestamps.
+The Metal surface keeps the existing FIFO present mode and buffer count.

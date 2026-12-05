@@ -74,6 +74,8 @@ pub enum Message {
     CloseWindow,
     /// Open or close the assistant panel, which the app keeps.
     ToggleAssistant,
+    #[cfg(target_os = "macos")]
+    OpenReadingAssistant,
     /// A message from the app's panel in this window's side, which the
     /// app takes back.
     Side(crate::ui::Outside),
@@ -351,6 +353,8 @@ impl MarkdownWindow {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            #[cfg(target_os = "macos")]
+            Message::OpenReadingAssistant => Task::none(),
             Message::Loaded(Ok(source)) => {
                 self.items = markdown::parse(&source).collect();
                 self.counts = (source.split_whitespace().count(), source.lines().count());
@@ -993,7 +997,7 @@ impl MarkdownWindow {
             )
         };
         let has_matches = found > 0;
-        let search = component::search_bar(
+        let search = ui::reading::document_search(
             text_input(&crate::fl!("markdown-search"), &self.query)
                 .align_x(crate::ui::dir::input_align(&self.query))
                 .id(self.search_id.clone())
@@ -1014,6 +1018,7 @@ impl MarkdownWindow {
                     .into(),
             ],
             SEARCH_WIDTH,
+            self.query.trim().is_empty(),
         );
         let zoom = self.zoom();
         let bar = crate::row![
@@ -1062,17 +1067,26 @@ impl MarkdownWindow {
             // The assistant sits beside the inspector, as in PDF and image
             // windows, where it comes before the markup button.
             component::group([
-                component::toggle_tool(
+                ui::reading::document_tool(
                     Icon::Info,
                     crate::fl!("markdown-inspector"),
                     self.inspector,
-                    Message::ToggleInspector,
+                    Some(Message::ToggleInspector),
                 ),
-                component::toggle_tool(
+                ui::reading::document_tool(
                     Icon::SmartToy,
                     crate::fl!("assistant-title"),
-                    self.assistant_shown,
-                    Message::ToggleAssistant,
+                    !cfg!(target_os = "macos") && self.assistant_shown,
+                    Some({
+                        #[cfg(target_os = "macos")]
+                        {
+                            Message::OpenReadingAssistant
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            Message::ToggleAssistant
+                        }
+                    }),
                 ),
             ]),
             ui::export::menu(
@@ -1098,7 +1112,7 @@ impl MarkdownWindow {
         ))
         .spacing(8)
         .align_y(Center);
-        component::toolbar(bar)
+        ui::reading::document_toolbar(bar)
     }
 
     fn inspector_view(&self) -> Element<'_, Message> {

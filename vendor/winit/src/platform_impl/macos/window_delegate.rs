@@ -151,6 +151,7 @@ declare_class!(
         #[method(windowWillClose:)]
         fn window_will_close(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillClose:");
+            self.view().stop_display_link();
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
                 // Since El Capitan, we need to be careful that delegate methods can't
@@ -215,6 +216,7 @@ declare_class!(
         #[method(windowDidResignKey:)]
         fn window_did_resign_key(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidResignKey:");
+            self.view().stop_display_link();
             // It happens rather often, e.g. when the user is Cmd+Tabbing, that the
             // NSWindowDelegate will receive a didResignKey event despite no event
             // being received when the modifiers are released.  This is because
@@ -349,12 +351,19 @@ declare_class!(
         fn window_did_change_occlusion_state(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidChangeOcclusionState:");
             let visible = self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
+            if !visible { self.view().stop_display_link(); }
             self.queue_event(WindowEvent::Occluded(!visible));
+        }
+
+        #[method(windowDidMiniaturize:)]
+        fn window_did_miniaturize(&self, _: Option<&AnyObject>) {
+            self.view().stop_display_link();
         }
 
         #[method(windowDidChangeScreen:)]
         fn window_did_change_screen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidChangeScreen:");
+            self.view().update_display_rate();
             let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
             if is_simple_fullscreen {
                 if let Some(screen) = self.window().screen() {
@@ -711,6 +720,7 @@ impl WindowDelegate {
         phase: crate::platform::drag_drop::Phase,
         sender: Option<&NSObject>,
     ) -> Option<usize> {
+        super::view::flush_document_scroll();
         let window = (self.window() as *const WinitWindow).cast();
         let info = sender.map_or(std::ptr::null(), |sender| (sender as *const NSObject).cast());
         crate::platform::drag_drop::call(phase, window, info)
@@ -1788,6 +1798,16 @@ fn restore_and_release_display(monitor: &MonitorHandle) {
 }
 
 impl WindowExtMacOS for WindowDelegate {
+    fn set_document_pacing(&self, enabled: bool) {
+        self.view().set_document_pacing(enabled);
+    }
+    fn animate_document(&self) {
+        self.view().arm_display_link();
+    }
+    fn document_link_running(&self) -> bool {
+        self.view().link_running()
+    }
+
     #[inline]
     fn simple_fullscreen(&self) -> bool {
         self.ivars().is_simple_fullscreen.get()

@@ -40,6 +40,8 @@ lto = "fat"
 
 # Adds file drag and drop to the clipboard's data device; see vendor/PATCHES.md.
 [patch.crates-io]
+iced_winit = { path = "vendor/iced_winit" }
+iced_wgpu = { path = "vendor/iced_wgpu" }
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 # Right to left text in text inputs; the copies live with scramble-ui, see
 # vendor/scramble-ui/vendor/PATCHES.md.

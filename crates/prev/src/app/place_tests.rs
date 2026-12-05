@@ -21,19 +21,20 @@ thread_local! {
 /// only while there is a title bar, and the body alone in full screen.
 pub(super) fn title_strip<'a>(
     height: f32,
+    integrated: bool,
     double_click: Message,
     keep: Option<u64>,
     body: Element<'a, Message>,
 ) -> Element<'a, Message> {
     if !INSTALLED.get() {
-        return ui::title_strip(height, double_click, keep, body);
+        return ui::window_title_strip(height, integrated, double_click, keep, body);
     }
     if height > 0.0 {
         iced::widget::column![
             iced::widget::mouse_area(
                 container(space())
                     .width(Fill)
-                    .height(height)
+                    .height(if integrated { 0. } else { height })
                     .style(style::chrome)
             )
             .on_double_click(double_click),
@@ -323,6 +324,18 @@ impl App {
         window.show_fullscreen(fullscreen);
         self.size = size;
         self.settle(vec![Event::Window(iced::window::Event::Resized(size))]);
+    }
+
+    // Recreate the exact page viewport for fixtures whose scroll offsets
+    // put a particular printed page or subpixel sliver at an edge.
+    fn original_canvas(size: Size, fullscreen: bool) -> Size {
+        let old_chrome = if fullscreen { 56. } else { TITLE_BAR + 56. };
+        let reading_bar = if fullscreen { 46. } else { prev::title_bar_macos::PDF_BAR_HEIGHT };
+        Size::new(size.width, size.height - old_chrome + reading_bar)
+    }
+
+    fn original_window_canvas(&mut self) {
+        self.frame(TITLE_BAR, Self::original_canvas(WINDOW, false), false);
     }
 
     fn full_screen(&mut self, on: bool) {
@@ -809,7 +822,9 @@ impl App {
     }
 
     /// The PDF as prev would save it now, opened again on its own: its
-    /// pages by width and height.
+    /// pages by width and height. When prev's own autosave has already
+    /// written the change (the command's work took longer than its delay),
+    /// there is nothing left to save and the window's file is that PDF.
     fn saved_and_reopened(&mut self) -> Self {
         let saved = self._dir.path().join("saved.pdf");
         let to = saved.clone();
@@ -822,6 +837,11 @@ impl App {
                 std::fs::write(to, bytes).map_err(|error| error.to_string())
             }));
         iced::futures::executor::block_on(save).unwrap().unwrap();
+        let saved = if saved.exists() {
+            saved
+        } else {
+            self.pdf().path().to_path_buf()
+        };
         App::open_pdf("reopened.pdf", |path| {
             std::fs::copy(&saved, path).unwrap();
         })
@@ -1892,10 +1912,10 @@ fn check_resize_commands(width: u32, sizes: &[(u32, u32)], page: usize) {
         app.wheel_to(y);
         let place = app.place();
         if command == "resize only" {
-            // Keep the title strip and give the canvas the same final dimensions.
+            // Keep the native buttons and give the canvas the same final dimensions.
             app.frame(
                 TITLE_BAR,
-                Size::new(FULL_SCREEN.width, FULL_SCREEN.height + TITLE_BAR),
+                FULL_SCREEN,
                 false,
             );
         } else {
@@ -2076,11 +2096,12 @@ const TALL_THIRD: [(u32, u32); 7] = [
 fn sliver_transition(enter: bool, order: &str) -> App {
     let sizes: &[_] = if enter { &TALL_FIRST } else { &TALL_THIRD };
     let mut app = App::open_pdf("numbered.pdf", |path| numbered_packet(path, sizes));
+    app.original_window_canvas();
     if enter {
         app.shortcut(Action::ActualSize);
         app.wheel_to(1505.0);
     } else {
-        app.full_screen(true);
+        app.frame(0., App::original_canvas(FULL_SCREEN, true), true);
         let v = app.pdf().viewer().unwrap();
         app.wheel_to(
             (v.layout.page_area(2).unwrap().y
@@ -2090,9 +2111,9 @@ fn sliver_transition(enter: bool, order: &str) -> App {
     }
     let before = app.place();
     let (strip, size) = if enter {
-        (0.0, FULL_SCREEN)
+        (0.0, App::original_canvas(FULL_SCREEN, true))
     } else {
-        (TITLE_BAR, WINDOW)
+        (TITLE_BAR, App::original_canvas(WINDOW, false))
     };
     match order {
         "strip first" => app.frame(strip, app.size, enter),
@@ -2100,7 +2121,7 @@ fn sliver_transition(enter: bool, order: &str) -> App {
         "together" => {}
         _ => unreachable!(),
     }
-    app.full_screen(enter);
+    app.frame(strip, size, enter);
     let after = app.place();
     assert_eq!(before.0, after.0);
     assert!((before.1.y - after.1.y).abs() <= 1.0);
@@ -2367,6 +2388,7 @@ fn reading_place_clamps_after_deleting_the_last_anchor() {
 fn reading_place_zoom_over_a_wheel_position() {
     let mut app = App::open_pdf("letters.pdf", |p| numbered_packet(p, &[(612, 792); 4]));
     app.shortcut(Action::ActualSize);
+    app.original_window_canvas();
     app.wheel_to(790.0);
     assert_eq!(printed_numbers(&app.copied()), [2]);
     // Page 2 used to contain the centre. Zooming about the top leaves
@@ -2435,6 +2457,7 @@ fn reading_place_clamped_page_down_keeps_the_choice_for_zoom() {
     let mut app = App::open_pdf("numbered.pdf", |p| {
         numbered_packet(p, &[(600, 812), (600, 180), (600, 180)])
     });
+    app.original_window_canvas();
     app.shortcut(Action::ActualSize);
     app.enter_page_number(2);
     let before = app.offset();
@@ -2509,6 +2532,7 @@ const MIXED_HEIGHTS: [(u32, u32); 4] = [(600, 601), (600, 85), (600, 1802), (600
 
 fn actual_size_at_two(sizes: &[(u32, u32)]) -> App {
     let mut app = App::open_pdf("packet.pdf", |p| numbered_packet(p, sizes));
+    app.original_window_canvas();
     app.shortcut(Action::ActualSize);
     app.enter_page_number(2);
     app
@@ -2535,7 +2559,7 @@ fn round_three_exact_keyboard_scrolling() {
     assert_eq!(printed_numbers(&app.copied()), [1]);
 
     let mut app = actual_size_at_two(&[(800, 601), (800, 85), (800, 420), (800, 800), (800, 650)]);
-    app.frame(TITLE_BAR, Size::new(900.0, 684.0), false);
+    app.frame(TITLE_BAR, App::original_canvas(Size::new(900.0, 684.0), false), false);
     let before = app.offset().y;
     press_key(&mut app, PageDown);
     assert_eq!(app.offset().y - before, 540.0);
@@ -2583,7 +2607,7 @@ fn round_three_fit_page_resizes() {
     let zoom = app.pdf().viewer().unwrap().layout.zoom;
     assert!((0.24..0.25).contains(&zoom));
     for width in [901.0, 910.0, 900.0] {
-        app.frame(TITLE_BAR, Size::new(width, 700.0), false);
+        app.frame(TITLE_BAR, App::original_canvas(Size::new(width, 700.0), false), false);
         assert_eq!(app.pdf().viewer().unwrap().layout.zoom, zoom);
         assert_eq!(printed_numbers(&app.copied()), [3]);
     }
@@ -2593,7 +2617,7 @@ fn round_three_fit_page_resizes() {
 fn round_three_cosmetic_resize() {
     let mut app = actual_size_at_two(&MIXED_HEIGHTS);
     for (width, height) in [(901.0, 700.0), (901.0, 701.0)] {
-        app.frame(TITLE_BAR, Size::new(width, height), false);
+        app.frame(TITLE_BAR, App::original_canvas(Size::new(width, height), false), false);
         assert_eq!(printed_numbers(&app.copied()), [2]);
     }
     app.shortcut(Action::Thumbnails);
@@ -2746,6 +2770,7 @@ fn round_three_ordinary_zoom_out_past_a_sliver() {
     let mut app = App::open_pdf("tall.pdf", |p| {
         numbered_packet(p, &[(600, 1496), (600, 200), (600, 800)])
     });
+    app.original_window_canvas();
     app.shortcut(Action::ActualSize);
     app.wheel_to(1333.0);
     app.shortcut(Action::ZoomOut);
@@ -2784,10 +2809,11 @@ fn round_three_offscreen_destinations_preserve_navigation_offsets() {
     let mut app = App::open_pdf("history.pdf", |p| {
         numbered_packet(p, &[(600, 810), (600, 180), (600, 180)])
     });
+    app.original_window_canvas();
     app.shortcut(Action::ActualSize);
     app.enter_page_number(3);
     app.enter_page_number(1);
-    app.frame(TITLE_BAR, Size::new(900.0, 380.0), false);
+    app.frame(TITLE_BAR, App::original_canvas(Size::new(900.0, 380.0), false), false);
     app.shortcut(Action::Back);
     assert_eq!(app.offset().y, 1000.0);
     assert_eq!(app.shown(), (vec![0, 1], true));
@@ -2867,6 +2893,7 @@ fn round_three_reading_line_at_document_ends_and_gap() {
         }
     }
     let mut app = App::open_pdf("gap.pdf", |p| numbered_packet(p, &[(612, 792); 2]));
+    app.original_window_canvas();
     app.shortcut(Action::ActualSize);
     app.wheel_to(770.0);
     assert_eq!(printed_numbers(&app.copied()), [1]);
@@ -2959,3 +2986,206 @@ fn the_reviewers_inputs_keep_page_six_and_copy_it() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+mod display_pacing {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, MacScrollSample, MouseScrollDelta, TouchPhase, WindowEvent};
+    use winit::platform::macos::pacing::{ScrollQueue, ordered_groups};
+
+    fn wheel(x: f64, dy: f64, phase: TouchPhase) -> MacScrollSample {
+        let device_id = DeviceId::dummy();
+        let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, dy));
+        MacScrollSample {
+            received: Instant::now(),
+            delta,
+            magnification: None,
+            touch_phase: 4,
+            momentum_phase: 0,
+            events: vec![
+                WindowEvent::CursorMoved {
+                    device_id,
+                    position: PhysicalPosition::new(x, 300.0),
+                },
+                WindowEvent::MouseWheel {
+                    device_id,
+                    delta,
+                    phase,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn phases_anchors_and_pinch_twins_keep_native_order() {
+        let mut queue = ScrollQueue::default();
+        let mut samples = vec![
+            wheel(100.0, -1.0, TouchPhase::Started),
+            wheel(100.0, 2.0, TouchPhase::Moved),
+        ];
+        samples[0].touch_phase = 1;
+        samples[1].touch_phase = 0;
+        samples[1].momentum_phase = 4;
+        let mut pinch = wheel(240.0, 3.0, TouchPhase::Moved);
+        pinch.magnification = Some(0.1);
+        let held = winit::event::Modifiers::default();
+        let command = winit::event::Modifiers::from(winit::keyboard::ModifiersState::SUPER);
+        pinch.events.splice(
+            1..1,
+            [
+                WindowEvent::PinchGesture {
+                    device_id: DeviceId::dummy(),
+                    delta: 0.1,
+                    phase: TouchPhase::Moved,
+                },
+                WindowEvent::ModifiersChanged(command),
+            ],
+        );
+        pinch.events.push(WindowEvent::ModifiersChanged(held));
+        samples.push(pinch);
+        samples.push(wheel(240.0, 0.0, TouchPhase::Ended));
+        for sample in samples.clone() {
+            queue.push(sample);
+        }
+        let pending = queue.drain();
+        assert_eq!(pending, samples);
+        assert!(queue.drain().is_empty());
+        let groups = ordered_groups(pending);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 4);
+        assert_eq!(groups[1].iter().filter(|input| !input.broadcast).count(), 2);
+        let events: Vec<_> = groups.into_iter().flatten().map(|i| i.event).collect();
+        assert_eq!(
+            events,
+            samples
+                .into_iter()
+                .flat_map(|s| s.events)
+                .collect::<Vec<_>>()
+        );
+        let converted: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| {
+                iced_winit::conversion::window_event(
+                    event,
+                    1.0,
+                    winit::keyboard::ModifiersState::empty(),
+                )
+            })
+            .collect();
+        // Three real wheel events and one converted pinch. Iced drops the native twin.
+        assert_eq!(
+            converted
+                .iter()
+                .filter(|e| matches!(e, Event::Mouse(mouse::Event::WheelScrolled { .. })))
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn idle_tail_stops_at_a_second_and_animation_extends_it() {
+        let start = Instant::now();
+        for hz in [60u32, 80, 120] {
+            let mut queue = ScrollQueue::default();
+            assert!(!queue.needs_tick(start));
+            queue.arm(start);
+            let active = (1..=hz * 3)
+                .filter(|i| {
+                    queue.needs_tick(start + Duration::from_secs_f64(*i as f64 / hz as f64))
+                })
+                .count();
+            assert_eq!(active, (hz - 1) as usize);
+            queue.arm(start + Duration::from_millis(800));
+            assert!(queue.needs_tick(start + Duration::from_millis(1799)));
+            assert!(!queue.needs_tick(start + Duration::from_millis(1800)));
+            queue.push(wheel(100.0, 1.0, TouchPhase::Moved));
+            assert!(queue.needs_tick(start + Duration::from_secs(4)));
+            assert_eq!(queue.drain().len(), 1);
+            queue.stop();
+            assert!(!queue.needs_tick(start + Duration::from_secs(4)));
+        }
+    }
+
+    #[test]
+    fn pending_scroll_reaches_the_window_before_delete_copy_or_a_typed_page() {
+        for command in ["copy", "delete", "number"] {
+            let mut app = App::open_pdf("numbered.pdf", |p| numbered_packet(p, &[(600, 800); 5]));
+            app.shortcut(Action::ActualSize);
+            let delta = app
+                .pdf()
+                .viewer()
+                .unwrap()
+                .layout
+                .page_area(2)
+                .unwrap()
+                .y
+                .round();
+            let mut queue = ScrollQueue::default();
+            queue.push(wheel(300.0, -f64::from(delta), TouchPhase::Moved));
+            assert_eq!(app.pdf().viewer().unwrap().current, 0);
+            // Exercise the production drain, cursor grouping and conversion, then
+            // dispatch the viewport report through the real document widget tree.
+            for group in ordered_groups(queue.drain()) {
+                let mut inputs = Vec::new();
+                for input in group {
+                    if let Some(event) = iced_winit::conversion::window_event(
+                        input.event,
+                        1.0,
+                        winit::keyboard::ModifiersState::empty(),
+                    ) {
+                        if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+                            app.pointer = mouse::Cursor::Available(position);
+                        }
+                        inputs.push(event);
+                    }
+                }
+                app.settle(inputs);
+            }
+            let (bounds, _, offset) = app.scroller();
+            let viewer = app.pdf().viewer().unwrap();
+            let area = viewer.view;
+            let visible = viewer.layout.visible_pages(&area);
+            assert!((area.y - offset.y).abs() < 1.0, "{command}: stale viewport");
+            assert_eq!(viewer.current, 2, "{command} must start on page three");
+            assert!(visible.contains(&viewer.current));
+            eprintln!(
+                "{command}: widget offset {offset:?}, size {:?}; reported viewport {area:?}, visible zero-based pages {visible:?}, command starts on page {}",
+                bounds.size(),
+                viewer.current + 1
+            );
+            let (reopened, expected) = match command {
+                "copy" => (app.copied(), vec![3]),
+                "delete" => {
+                    app.page_action(pdf_window::PageAction::Delete);
+                    (app.saved_and_reopened(), vec![1, 2, 4, 5])
+                }
+                _ => {
+                    app.enter_page_number(5);
+                    (app.copied(), vec![5])
+                }
+            };
+            assert_eq!(printed_numbers(&reopened), expected);
+            if let Some(binary) = std::env::var_os("PREV_TEST_PDFTOTEXT") {
+                // Reopen the actual written fixture through a second PDF engine.
+                let output = std::process::Command::new(binary)
+                    .arg(reopened.pdf().path())
+                    .arg("-")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{command}: Poppler failed");
+                let pages: Vec<usize> = std::str::from_utf8(&output.stdout)
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|word| word.parse().unwrap())
+                    .collect();
+                eprintln!("{command}: Poppler read page labels {pages:?}");
+                assert_eq!(pages, expected);
+            }
+            assert!(queue.drain().is_empty());
+        }
+    }
+}
+
+mod reading_bar_tests;

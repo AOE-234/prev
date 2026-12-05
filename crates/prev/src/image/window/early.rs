@@ -71,10 +71,11 @@ impl ImageWindow {
         item.state = ItemState::Loading;
         let load = super::next_load();
         item.load = load;
+        item.early = None;
         let path = item.path.clone();
         Some(Task::perform(
             super::spawn(move || {
-                let bytes = std::fs::read(&path).ok()?;
+                let bytes = std::sync::Arc::new(std::fs::read(&path).ok()?);
                 make(&bytes, true, (0.0, 0.0))
             }),
             move |result| Message::Early(index, load, true, result.ok().flatten()),
@@ -170,6 +171,16 @@ impl ImageWindow {
         if item.load != load {
             return Task::none();
         }
+        // Only while the photo is still loading: once prev's own decode has
+        // answered, or failed, the engine's late copy is not wanted, and a
+        // file prev could not open gets no thumbnail from it.
+        if !matches!(item.state, ItemState::Loading) {
+            return if only_thumbnail {
+                self.load_next()
+            } else {
+                Task::none()
+            };
+        }
         if let Some(image) = &image
             && item.thumbnail.is_none()
         {
@@ -179,13 +190,10 @@ impl ImageWindow {
         }
         if only_thumbnail {
             // Failed, the next look at it decodes it whole, as before.
-            if matches!(item.state, ItemState::Loading) {
-                item.state = ItemState::Waiting;
-            }
+            item.state = ItemState::Waiting;
             return self.load_next();
         }
-        // Only while prev's own decode is on its way.
-        if let (Some(handle), ItemState::Loading) = (image.and_then(|image| image.copy), &item.state) {
+        if let Some(handle) = image.and_then(|image| image.copy) {
             item.early = Some(Early { handle });
         }
         Task::none()
@@ -231,7 +239,11 @@ fn reduced(image: &super::LoadedImage, screen: (f32, f32)) -> Option<(u32, Handl
 /// The photo engine's copy of the photo in `bytes`: a thumbnail alone, or
 /// a copy big enough for a window filling `screen` pixels.
 #[cfg(target_os = "macos")]
-fn make(bytes: &[u8], only_thumbnail: bool, screen: (f32, f32)) -> Option<EarlyImage> {
+fn make(
+    bytes: &std::sync::Arc<Vec<u8>>,
+    only_thumbnail: bool,
+    screen: (f32, f32),
+) -> Option<EarlyImage> {
     let copy = prev_image::apple::copy(bytes, |size| {
         if only_thumbnail {
             super::THUMBNAIL_SIZE
@@ -248,13 +260,15 @@ fn make(bytes: &[u8], only_thumbnail: bool, screen: (f32, f32)) -> Option<EarlyI
 }
 
 #[cfg(not(target_os = "macos"))]
-fn make(_: &[u8], _: bool, _: (f32, f32)) -> Option<EarlyImage> {
+fn make(_: &std::sync::Arc<Vec<u8>>, _: bool, _: (f32, f32)) -> Option<EarlyImage> {
     None
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::super::{ImageWindow, ItemState, Message, Source};
+    use super::super::{Edit, ImageWindow, ItemState, Message, Source};
+    use super::Early;
+    use crate::shortcuts::Action;
     use super::SCREEN;
     use crate::image::canvas::CanvasEvent;
     use iced::widget::image::Handle;
@@ -450,7 +464,7 @@ mod tests {
         assert_eq!(shown.image.width, 2400);
         // A copy from an earlier load is not shown while loading again.
         window.items[0].state = ItemState::Loading;
-        let made = super::make(&std::fs::read(&other).unwrap(), false, (1000.0, 700.0));
+        let made = super::make(&std::sync::Arc::new(std::fs::read(&other).unwrap()), false, (1000.0, 700.0));
         let _ = window.early_arrived(0, load - 1, false, made);
         assert!(window.items[0].early.is_none());
         // A reduced copy of the unedited pixels, finishing after an edit,
@@ -477,6 +491,221 @@ mod tests {
         };
         assert!(shown.levels_pending.contains(&2), "the edited level is still awaited");
         assert!(shown.reduced.is_none());
+    }
+
+    /// Re-check point 1: the photo engine's copy arriving after prev's own
+    /// decode has failed does not give the failed photo a thumbnail.
+    #[test]
+    fn a_late_copy_for_a_failed_photo_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = photos(dir.path(), 1);
+        let (mut window, task) = small_screen(files.clone());
+        run(&mut window, task);
+        let load = window.items[0].load;
+        let made = super::make(&std::sync::Arc::new(std::fs::read(&files[0].0).unwrap()), false, (1000.0, 700.0));
+        assert!(made.is_some());
+        let item = &mut window.items[0];
+        item.state = ItemState::Failed("cannot open".into());
+        item.thumbnail = None;
+        item.size = None;
+        let _ = window.early_arrived(0, load, false, made);
+        let item = &window.items[0];
+        assert!(item.thumbnail.is_none() && item.size.is_none() && item.early.is_none());
+        assert!(matches!(item.state, ItemState::Failed(_)));
+    }
+
+    /// Re-check point 2: a copy for the screen that the GPU has no room
+    /// for is drawn from memory, rather than leaving the thumbnail shown.
+    #[test]
+    fn a_copy_the_gpu_refuses_is_still_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = photos(dir.path(), 1);
+        let (mut window, task) = small_screen(files.clone());
+        run(&mut window, task);
+        let load = window.items[0].load;
+        let ItemState::Loaded(shown) = &mut window.items[0].state else {
+            panic!("the photo is shown")
+        };
+        // As for a neighbour decoded ahead, with no copy for this screen.
+        shown.reduced = None;
+        shown.levels.clear();
+        shown.levels_pending.insert(2);
+        let copy = super::super::downscale(shown.image.full.as_ref().unwrap(), 2400, 1600, 2).unwrap();
+        let _ = window.update(Message::LevelRefused(0, load, 0, 2, copy.clone()));
+        let ItemState::Loaded(shown) = &window.items[0].state else {
+            panic!("the photo is shown")
+        };
+        assert!(shown.levels_pending.is_empty());
+        assert_eq!(window.display_handle().expect("drawn").id(), copy.id());
+        // One for an older load is not kept.
+        let _ = window.update(Message::LevelRefused(0, load - 1, 0, 2, Handle::from_rgba(1, 1, vec![0; 4])));
+        assert_eq!(window.display_handle().expect("drawn").id(), copy.id());
+    }
+
+    /// Shows photo 0 of `window` as only the photo engine's copy, as while
+    /// it decodes, and returns its load and its own decode to deliver.
+    fn early_only(window: &mut ImageWindow, path: &Path) -> (u64, super::super::LoadedImage) {
+        let item = &mut window.items[0];
+        item.state = ItemState::Loading;
+        item.early = Some(Early {
+            handle: Handle::from_rgba(1, 1, vec![0; 4]),
+        });
+        let image = super::super::load(path, Source::Raster(ImageFormat::Jpeg)).unwrap();
+        (item.load, image)
+    }
+
+    fn output_size(window: &ImageWindow) -> Option<(u32, u32)> {
+        let ItemState::Loaded(shown) = &window.items[0].state else {
+            return None;
+        };
+        shown.editor.as_ref().map(|editor| editor.output_size())
+    }
+
+    /// Opens `path` as the one photo of a window and delivers the photo
+    /// engine's copy, holding back prev's own decode, which it returns.
+    fn opened_early(path: &Path) -> (ImageWindow, Message) {
+        use iced::futures::{StreamExt, executor::block_on};
+        let (mut window, opening) =
+            small_screen(vec![(path.to_path_buf(), Source::Raster(ImageFormat::Jpeg))]);
+        let mut stream = iced_runtime::task::into_stream(opening).unwrap();
+        let mut decoded = None;
+        while let Some(action) = block_on(stream.next()) {
+            if let iced_runtime::Action::Output(message) = action {
+                match message {
+                    Message::Early(..) => {
+                        let _ = window.update(message);
+                    }
+                    Message::Loaded(..) => decoded = Some(message),
+                    _ => {}
+                }
+            }
+        }
+        assert!(window.early_handle().is_some(), "the photo engine's copy shows");
+        (window, decoded.expect("prev's own decode"))
+    }
+
+    /// Whether a run of the window's tasks wrote the photo.
+    fn saved(replies: &[Message]) -> bool {
+        replies
+            .iter()
+            .any(|message| matches!(message, Message::Saved(_, _, Ok(_))))
+    }
+
+    /// The review's sequence: while the first file's photo engine copy
+    /// shows, the file is reverted (here put back by hand, as Revert's
+    /// restore does) and Rotate pressed. The old copy goes from the screen
+    /// at once, Rotate does nothing, and the restored file stays as it was.
+    #[test]
+    fn rotate_after_a_revert_while_the_old_copy_shows_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        let restored_path = dir.path().join("restored.jpg");
+        photo(&restored_path, 64, 32, 211);
+        let restored = std::fs::read(&restored_path).unwrap();
+        photo(&path, 2400, 1600, 31);
+        let (mut window, old) = opened_early(&path);
+        let first = window.display_handle().unwrap().id();
+        std::fs::write(&path, &restored).unwrap();
+        let reload = window.update(Message::Reverted(Ok(())));
+        assert!(window.items[0].early.is_none(), "the old copy is dropped");
+        assert_ne!(window.display_handle().map(Handle::id), Some(first));
+        let _ = window.shortcut(Action::RotateRight).unwrap();
+        let _ = window.update(old);
+        let replies = run(&mut window, reload);
+        assert!(!saved(&replies));
+        assert_eq!(std::fs::read(&path).unwrap(), restored);
+        // Once the restored photo's own decode is in, Rotate works on it.
+        assert_eq!(output_size(&window), None);
+        let _ = window.shortcut(Action::RotateRight).unwrap();
+        assert_eq!(output_size(&window), Some((32, 64)));
+    }
+
+    /// The review's other sequence: Rotate pressed while the photo engine's
+    /// copy shows, then another file moved over the photo before its decode
+    /// arrives. Nothing was kept to do, so nothing writes over that file.
+    #[test]
+    fn rotate_while_the_early_copy_shows_never_writes_over_a_replaced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("submission.jpg");
+        photo(&path, 2400, 1600, 31);
+        let (mut window, decoded) = opened_early(&path);
+        let _ = window.shortcut(Action::RotateRight).unwrap();
+        let other = dir.path().join("different.jpg");
+        photo(&other, 64, 32, 211);
+        std::fs::rename(&other, &path).unwrap();
+        let replacement = std::fs::read(&path).unwrap();
+        let task = window.update(decoded);
+        let replies = run(&mut window, task);
+        assert!(!saved(&replies));
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        assert_eq!(output_size(&window), None, "nothing turned");
+    }
+
+    /// While only the photo engine's copy shows, Rotate, both flips,
+    /// Markup, Paste into a new Markup and a drop onto a new Markup do
+    /// nothing, from the toolbar and from the menu and keys alike, and
+    /// nothing is kept for later; once the photo's own decode is in, they
+    /// work as usual.
+    #[test]
+    fn edits_on_the_early_copy_do_nothing_by_any_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = photos(dir.path(), 2);
+        let (mut window, task) = small_screen(files.clone());
+        run(&mut window, task);
+        let (load, image) = early_only(&mut window, &files[0].0);
+        let untouched = |window: &ImageWindow| {
+            let item = &window.items[0];
+            output_size(window).is_none()
+                && !item.markup_starting
+                && item.markup.is_none()
+                && item.on_open.is_none()
+        };
+        // The toolbar's buttons.
+        for edit in [
+            Edit::RotateLeft,
+            Edit::RotateRight,
+            Edit::FlipHorizontal,
+            Edit::FlipVertical,
+        ] {
+            let _ = window.update(Message::Edit(edit));
+            assert!(untouched(&window), "{edit:?}");
+        }
+        let _ = window.update(Message::ToggleMarkup);
+        assert!(untouched(&window), "the Markup button");
+        // The menu's items and their keys.
+        for action in [
+            Action::RotateLeft,
+            Action::RotateRight,
+            Action::ShowMarkup,
+            Action::Paste,
+        ] {
+            let _ = window.shortcut(action);
+            assert!(untouched(&window), "{action:?}");
+        }
+        // A drop onto the picture.
+        let (_, refused) = window.drop_in(
+            500.0,
+            350.0,
+            crate::drag::Dropped::Text("Late".into()),
+            crate::drag::Action::Copy,
+            false,
+        );
+        assert!(refused.is_empty());
+        assert!(untouched(&window), "a drop");
+        // The decode arrives: nothing was kept to do.
+        let _ = window.update(Message::Loaded(0, load, Ok(image)));
+        assert!(matches!(window.items[0].state, ItemState::Loaded(_)));
+        assert!(untouched(&window), "nothing done once decoded");
+        // Now they work.
+        let _ = window.update(Message::ToggleMarkup);
+        assert!(window.items[0].markup_starting, "Markup on its way");
+        let mut window = small_screen(files.clone()).0;
+        let (load, image) = early_only(&mut window, &files[0].0);
+        let _ = window.update(Message::Loaded(0, load, Ok(image)));
+        let _ = window.update(Message::Edit(Edit::RotateLeft));
+        assert_eq!(output_size(&window), Some((1600, 2400)));
+        let _ = window.shortcut(Action::RotateRight);
+        assert_eq!(output_size(&window), Some((2400, 1600)));
     }
 
     /// Review point 4: A photo that fails to open loses the photo engine's thumbnail.

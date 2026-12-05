@@ -1266,8 +1266,8 @@ mod tests {
         assert!(matches("", name, folder));
         assert!(matches("study", name, folder));
         assert!(matches("STUDY guide", name, folder));
-        assert!(matches("  unit   ecology ", name, folder));
-        assert!(!matches("unit astronomy", name, folder));
+        assert!(matches("  unit   coastal ", name, folder));
+        assert!(!matches("unit forestry", name, folder));
         assert!(matches("ÉTÉ", "été.png", "~"));
         let recent: Vec<RecentFile> = ["/a/Exam.pdf", "/b/Notes.md", "/exam/photo.png"]
             .into_iter()

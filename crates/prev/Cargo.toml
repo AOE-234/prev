@@ -14,9 +14,10 @@ workspace = true
 winresource = "0.1"
 
 [dependencies]
+prev-frame-timing = { path = "../prev-frame-timing" }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-iced = { version = "0.14", features = ["advanced", "canvas", "highlighter", "image-without-codecs", "markdown"] }
+iced = { version = "0.14", features = ["advanced", "canvas", "highlighter", "image-without-codecs", "lazy", "markdown"] }
 iced_runtime = "0.14"
 scramble-ui.workspace = true
 # The interface's text, from i18n/<language>/prev.ftl (Project Fluent).
@@ -73,8 +74,8 @@ mupdf = { version = "0.8", default-features = false }
 winit = { version = "0.30", default-features = false }
 muda = { version = "0.20", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSPrintInfo", "NSPrintOperation", "NSPrintPanel", "NSPrinter", "NSResponder", "NSSharingService", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSURL", "NSDictionary", "NSGeometry", "NSObjCRuntime", "NSRange", "NSString", "NSUserDefaults", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSPrintInfo", "NSPrintOperation", "NSPrintPanel", "NSPrinter", "NSResponder", "NSSharingService", "NSStringDrawing", "NSTextAttachment", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSBundle", "NSData", "NSURL", "NSDictionary", "NSGeometry", "NSObjCRuntime", "NSRange", "NSString", "NSUserDefaults", "NSValue"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.15", default-features = false }
@@ -84,3 +85,6 @@ clipboard-win = "5"
 windows-core = "0.62"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_Storage_Xps", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+iced_winit = { version = "0.14", default-features = false }

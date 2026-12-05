@@ -13,6 +13,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{c_int, c_long, c_void};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ImageFormat;
@@ -39,13 +40,35 @@ const CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
 const CG_BLEND_MODE_COPY: c_int = 17;
 const CG_INTERPOLATION_NONE: c_int = 1;
 
+/// Core Foundation's description of an allocator: here one that frees
+/// nothing itself and only keeps a photo's bytes alive while it lives.
+#[repr(C)]
+struct CFAllocatorContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<unsafe extern "C" fn(*const c_void)>,
+    copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFTypeRef>,
+    allocate: Option<unsafe extern "C" fn(CFIndex, usize, *mut c_void) -> *mut c_void>,
+    reallocate: Option<unsafe extern "C" fn(*mut c_void, CFIndex, usize, *mut c_void) -> *mut c_void>,
+    deallocate: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    preferred_size: Option<unsafe extern "C" fn(CFIndex, usize, *mut c_void) -> CFIndex>,
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRelease(object: CFTypeRef);
-    fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
+    fn CFAllocatorCreate(allocator: CFTypeRef, context: *mut CFAllocatorContext) -> CFTypeRef;
+    fn CFDataCreateWithBytesNoCopy(
+        allocator: CFTypeRef,
+        bytes: *const u8,
+        length: CFIndex,
+        bytes_deallocator: CFTypeRef,
+    ) -> CFTypeRef;
     fn CFNumberCreate(allocator: CFTypeRef, kind: CFIndex, value: *const c_void) -> CFTypeRef;
     fn CFNumberGetValue(number: CFTypeRef, kind: CFIndex, value: *mut c_void) -> bool;
     fn CFDictionaryCreate(
@@ -65,6 +88,7 @@ unsafe extern "C" {
     static kCGImageSourceCreateThumbnailWithTransform: CFTypeRef;
     static kCGImageSourceThumbnailMaxPixelSize: CFTypeRef;
     static kCGImageSourceShouldCacheImmediately: CFTypeRef;
+    static kCGImageSourceShouldCache: CFTypeRef;
     static kCGImagePropertyPixelWidth: CFTypeRef;
     static kCGImagePropertyPixelHeight: CFTypeRef;
     static kCGImagePropertyOrientation: CFTypeRef;
@@ -152,12 +176,70 @@ struct Source {
     index: usize,
 }
 
-fn open(bytes: &[u8]) -> Option<Source> {
+/// Gives back the share of a photo's bytes an allocator held.
+unsafe extern "C" fn let_go(info: *const c_void) {
+    // SAFETY: `info` is the share `Arc::into_raw` made in `held`, given
+    // back once, when Core Foundation frees the allocator.
+    unsafe { drop(Arc::from_raw(info.cast::<Vec<u8>>())) }
+}
+
+/// Frees nothing: the bytes belong to the share the allocator holds.
+unsafe extern "C" fn keep(_: *mut c_void, _: *mut c_void) {}
+
+/// Allocates nothing: this allocator is only ever asked to free.
+unsafe extern "C" fn none(_: CFIndex, _: usize, _: *mut c_void) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+/// The photo's bytes as Core Foundation data, without copying them: the
+/// data holds a share of `bytes` for as long as it, or anything in ImageIO
+/// that keeps it, lives, so they cannot be freed under it.
+fn held(bytes: &Arc<Vec<u8>>) -> Option<Owned> {
     let length = CFIndex::try_from(bytes.len()).ok()?;
-    // SAFETY: the bytes outlive the call, which copies them.
-    let data = Owned::new(unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), length) })?;
-    // SAFETY: `data` is a valid CFData, which the source retains.
-    let source = Owned::new(unsafe { CGImageSourceCreateWithData(data.0, std::ptr::null()) })?;
+    let mut context = CFAllocatorContext {
+        version: 0,
+        info: Arc::into_raw(Arc::clone(bytes)).cast_mut().cast(),
+        retain: None,
+        release: Some(let_go),
+        copy_description: None,
+        allocate: Some(none),
+        reallocate: None,
+        deallocate: Some(keep),
+        preferred_size: None,
+    };
+    // SAFETY: the context is copied by the call; from here the allocator
+    // owns the share in `info` and gives it back through `let_go`.
+    let Some(allocator) = Owned::new(unsafe { CFAllocatorCreate(std::ptr::null(), &raw mut context) })
+    else {
+        // SAFETY: no allocator took the share, so it is given back here.
+        unsafe { let_go(context.info) };
+        return None;
+    };
+    // SAFETY: the bytes stay put while the allocator's share lives, and the
+    // data retains the allocator until it is freed itself.
+    Owned::new(unsafe {
+        CFDataCreateWithBytesNoCopy(std::ptr::null(), bytes.as_ptr(), length, allocator.0)
+    })
+}
+
+fn open(bytes: &Arc<Vec<u8>>) -> Option<Source> {
+    let data = held(bytes)?;
+    // SAFETY: the key and kCFBooleanFalse are framework constants.
+    let options = Owned::new(unsafe {
+        let keys = [kCGImageSourceShouldCache];
+        let values = [kCFBooleanFalse];
+        CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            keys.len() as CFIndex,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        )
+    })?;
+    // SAFETY: `data` is a valid CFData, which the source retains; it is
+    // told not to keep the decoded photo, only the copy asked for.
+    let source = Owned::new(unsafe { CGImageSourceCreateWithData(data.0, options.0) })?;
     // SAFETY: `source` is a valid image source. ImageIO traps when asked
     // for the primary image of a source that read nothing, so the count
     // and status come first.
@@ -219,7 +301,7 @@ fn upright_size(source: &Source) -> Option<(u32, u32)> {
 /// upright, whose longer side is `longest(size)` pixels at most, where
 /// `size` is the whole photo's upright size; `None` when ImageIO cannot
 /// make one.
-pub fn copy(bytes: &[u8], longest: impl FnOnce((u32, u32)) -> u32) -> Option<Copy> {
+pub fn copy(bytes: &Arc<Vec<u8>>, longest: impl FnOnce((u32, u32)) -> u32) -> Option<Copy> {
     let source = open(bytes)?;
     let size = upright_size(&source)?;
     let longest = longest(size).clamp(1, size.0.max(size.1));
@@ -491,7 +573,7 @@ mod tests {
             .unwrap()
             .frames
             .remove(0);
-        let apple = copy(&std::fs::read(path).unwrap(), |(width, height)| width.max(height))
+        let apple = copy(&Arc::new(std::fs::read(path).unwrap()), |(width, height)| width.max(height))
             .expect("ImageIO reads it");
         assert_eq!(apple.size, (ours.width, ours.height), "{}", path.display());
         assert_eq!(
@@ -552,6 +634,21 @@ mod tests {
         out
     }
 
+    /// ImageIO reads the photo's own bytes, not a copy, and lets go of its
+    /// share of them once the copy is made.
+    #[test]
+    fn the_photos_bytes_are_shared_and_let_go() {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgba8(photo(300, 200, false))
+            .to_rgb8()
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let bytes = Arc::new(jpeg);
+        let made = copy(&bytes, |(width, height)| width.max(height)).expect("a copy");
+        assert_eq!(made.size, (300, 200));
+        assert_eq!(Arc::strong_count(&bytes), 1, "ImageIO keeps no share");
+    }
+
     /// Photos turned by their EXIF orientation come out the same size and
     /// the same way up as prev's own decoder turns them.
     #[test]
@@ -573,7 +670,7 @@ mod tests {
             let (mean, _) = compare(&path, ImageFormat::Jpeg);
             assert!(mean < 1.5, "orientation {orientation}: mean difference {mean}");
             // And a reduced copy, as shown, matches the same way.
-            let small = copy(&std::fs::read(&path).unwrap(), |_| 200).unwrap();
+            let small = copy(&Arc::new(std::fs::read(&path).unwrap()), |_| 200).unwrap();
             let grid_ours = grid(&ours.pixels, ours.width, ours.height, 8, 1);
             let grid_small = grid(&small.frame.pixels, small.frame.width, small.frame.height, 8, 1);
             assert!(grid_difference(&grid_ours, &grid_small) < 6.0, "{orientation}");
@@ -622,7 +719,9 @@ mod tests {
 
     #[test]
     fn bytes_that_are_no_photo_give_nothing() {
-        assert!(copy(b"", |_| 100).is_none());
-        assert!(copy(b"not a photo at all", |_| 100).is_none());
+        assert!(copy(&Arc::new(Vec::new()), |_| 100).is_none());
+        let bytes = Arc::new(b"not a photo at all".to_vec());
+        assert!(copy(&bytes, |_| 100).is_none());
+        assert_eq!(Arc::strong_count(&bytes), 1, "let go");
     }
 }

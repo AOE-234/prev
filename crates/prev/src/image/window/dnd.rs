@@ -64,6 +64,8 @@ impl ImageWindow {
                 (Task::none(), Vec::new())
             }
             Dropped::Nothing => (Task::none(), Vec::new()),
+            // Not before prev's own decode of the photo is in.
+            _ if !self.decoded() => (Task::none(), Vec::new()),
             dropped => match self.items[index].markup.as_mut() {
                 Some(markup) => {
                     let (task, files) = markup.window.drop_in(x, y, dropped, action, false);

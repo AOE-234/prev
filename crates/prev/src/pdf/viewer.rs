@@ -65,15 +65,20 @@ const LATENCY_SAMPLES: usize = 4096;
 const STAND_IN_ZOOMS: usize = 3;
 /// How long a zoom by steps (a pinch, a command-scroll) must stay still
 /// before tiles are drawn at it: a pinch passes through a new zoom on
-/// every frame, and tiles drawn for those are thrown away unseen.
-const ZOOM_STILL: Duration = Duration::from_millis(30);
+/// every frame, and tiles drawn for those are thrown away unseen. Fingers
+/// that pause up to this long between small moves draw nothing meanwhile:
+/// measured with pauses of 40 ms, 30 ms drew some 2,000 to 4,000 tiles
+/// during the pinch and 60 ms none, for about 30 ms more before the page
+/// is sharp once the pinch ends.
+const ZOOM_STILL: Duration = Duration::from_millis(60);
 /// A tile of a page slower than this to draw, after the page's first, marks
 /// the page as one whose tiles are worth drawing side by side, as a
 /// scanned page's are (some 20 ms each on an M5 Pro, against half a
 /// millisecond for a typed page's).
 const SLOW_TILE: Duration = Duration::from_millis(4);
-/// The same for the page's first tile, which may also load its fonts.
-const SLOW_FIRST_TILE: Duration = Duration::from_millis(15);
+/// The same for the page's first tile, which may also load its fonts: a
+/// typed page's takes some 0.6 ms (2.8 at most), a scanned page's 9 to 12.
+const SLOW_FIRST_TILE: Duration = Duration::from_millis(5);
 
 /// Tiles are drawn ahead of a scroll by at least this many screens, more
 /// the faster it goes, up to [`AHEAD_MOST`]; and kept this far behind.
@@ -346,6 +351,20 @@ enum PageChangeCause {
     Relaid(Option<usize>),
 }
 
+/// Transient per-document pointer choice. Hidden means a stale click from
+/// a wider layout cannot arm Hand. The responsive bar records whether it fits.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadingPointer {
+    Hidden,
+    Select,
+    Hand,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandDrag { Idle, Held, Interrupted }
+
 pub struct PdfViewer {
     pub handle: DocumentHandle,
     pub info: DocumentInfo,
@@ -368,6 +387,9 @@ pub struct PdfViewer {
     tile_bytes: usize,
     /// This window's place in the tile memory the windows share.
     _tile_share: super::tile_budget::Share,
+    /// A share of tile memory for this viewer alone, in tests.
+    #[cfg(test)]
+    test_share: Option<usize>,
     tiles_in_flight: HashMap<TileKey, (Ticket, Instant)>,
     /// Those of them sent to the one-at-a-time thread.
     serial_in_flight: HashSet<TileKey>,
@@ -433,6 +455,11 @@ pub struct PdfViewer {
     /// Kept here rather than in the canvas, whose state is made anew when
     /// the layout around it changes, as a redraw can.
     command: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) reading_pointer: std::cell::Cell<ReadingPointer>,
+    /// A drag begun by Hand alone must stop if its toolbar choice disappears.
+    #[cfg(target_os = "macos")]
+    pub(super) hand_drag: std::cell::Cell<HandDrag>,
     panning: bool,
     /// Bumped whenever page numbers change.
     epoch: u64,
@@ -455,6 +482,11 @@ impl Drop for PdfViewer {
 }
 
 impl PdfViewer {
+    /// Resident CPU tile payload and its current share of the process budget.
+    pub fn tile_memory(&self) -> (usize, usize) {
+        (self.tile_bytes, super::tile_budget::per_window())
+    }
+
     pub fn new(handle: DocumentHandle, info: DocumentInfo, pool: Arc<RenderPool>) -> Self {
         let view = Area {
             x: 0.0,
@@ -496,6 +528,8 @@ impl PdfViewer {
             tiles: HashMap::new(),
             tile_bytes: 0,
             _tile_share: super::tile_budget::Share::new(),
+            #[cfg(test)]
+            test_share: None,
             tiles_in_flight: HashMap::new(),
             serial_in_flight: HashSet::new(),
             ahead_in_flight: HashSet::new(),
@@ -533,6 +567,10 @@ impl PdfViewer {
             edit: Editing::default(),
             shift: false,
             command: false,
+            #[cfg(target_os = "macos")]
+            reading_pointer: std::cell::Cell::new(ReadingPointer::Hidden),
+            #[cfg(target_os = "macos")]
+            hand_drag: std::cell::Cell::new(HandDrag::Idle),
             panning: false,
             epoch: 0,
             selected_pages: std::collections::BTreeSet::new(),
@@ -559,6 +597,31 @@ impl PdfViewer {
 
     pub fn command(&self) -> bool {
         self.command
+    }
+
+    pub fn hand_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.reading_pointer.get() == ReadingPointer::Hand
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn release_hand(&self) {
+        if self.hand_active() {
+            self.reading_pointer.set(ReadingPointer::Select);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn interrupt_hand_drag(&self) {
+        if self.hand_drag.get() == HandDrag::Held {
+            self.hand_drag.set(HandDrag::Interrupted);
+        }
     }
 
     pub fn panning(&self) -> bool {
@@ -766,6 +829,7 @@ impl PdfViewer {
             PdfMessage::DisplayReady(page, display) => {
                 let Some(SharedDisplay(display)) = display else {
                     self.displays_requested.remove(&page);
+                    self.copy_failed(page);
                     return Task::none();
                 };
                 // A page an edit has replaced meanwhile keeps the edited
@@ -901,8 +965,11 @@ impl PdfViewer {
             }
             PdfMessage::MarkupReady(page, markup) => {
                 match markup {
+                    // A page an edit has changed meanwhile keeps the notes
+                    // and fields the edit gave it: this read is of the page
+                    // before it.
                     Some(markup) => {
-                        self.markup.insert(page, markup);
+                        self.markup.entry(page).or_insert(markup);
                     }
                     None => {
                         self.markup_requested.remove(&page);
@@ -1503,15 +1570,18 @@ impl PdfViewer {
             let Some(display) = self.displays.get(&page).cloned() else {
                 continue;
             };
-            tasks.push(self.request_preview(page, &display, order as u32));
-            tasks.push(self.request_text(page, &display));
-            let Some(area) = self.layout.page_area(page) else {
-                continue;
-            };
             // Cheap tiles go one at a time, slow ones side by side; a page
             // not yet measured goes as the last one measured did.
             let cost = Arc::clone(self.tile_costs.entry(page).or_default());
             let known = cost.slow();
+            // A page not yet measured has its preview after its tiles, so
+            // the tiles that measure it are not held up behind it.
+            let preview = order as u32 + if known.is_none() { 17 } else { 0 };
+            tasks.push(self.request_preview(page, &display, preview));
+            tasks.push(self.request_text(page, &display));
+            let Some(area) = self.layout.page_area(page) else {
+                continue;
+            };
             if let Some(slow) = known {
                 self.slow_pages = slow;
             }
@@ -1641,10 +1711,17 @@ impl PdfViewer {
         // A late tile no longer asked for, at a zoom no longer shown, is kept
         // only as a stand-in for a page with nothing drawn: else the trim to
         // two zooms after a pinch would not hold.
-        let unwanted = !answered
-            && !self.tiles_in_flight.contains_key(&key)
-            && key.scale != scale_key(self.render_scale())
+        let unasked = !answered && !self.tiles_in_flight.contains_key(&key);
+        let old_zoom = key.scale != scale_key(self.render_scale())
             && self.tiles.keys().any(|other| other.page == key.page);
+        // Nor is one for a page out of view, such as a tile drawn ahead and
+        // given up once drawn, kept past the three quarters of memory that
+        // drawing ahead may fill.
+        let no_room = result
+            .as_ref()
+            .is_some_and(|(_, bytes)| *bytes > self.ahead_room(self.tile_share()))
+            && !self.layout.visible_pages(&self.view).contains(&key.page);
+        let unwanted = unasked && (old_zoom || no_room);
         if let Some((handle, bytes)) = result.filter(|_| !unwanted) {
             // The page's previous look is no longer needed here.
             if let Some(previous) = key.generation.checked_sub(1)
@@ -1749,7 +1826,7 @@ impl PdfViewer {
         wanted: &mut HashSet<TileKey>,
         tasks: &mut Vec<Task<PdfMessage>>,
     ) {
-        let mut room = self.ahead_room(super::tile_budget::per_window());
+        let mut room = self.ahead_room(self.tile_share());
         if room == 0 {
             return;
         }
@@ -1874,6 +1951,9 @@ impl PdfViewer {
             }
             None => {
                 self.texts_requested.remove(&page);
+                // The page as it shows could not be read: asking again
+                // would fail again.
+                self.copy_failed(page);
             }
         }
         if let Some(selection) = self.pending_copy {
@@ -1928,10 +2008,19 @@ impl PdfViewer {
         self.evict_tiles();
     }
 
+    /// Bytes of tiles this window may keep now.
+    fn tile_share(&self) -> usize {
+        #[cfg(test)]
+        if let Some(share) = self.test_share {
+            return share;
+        }
+        super::tile_budget::per_window()
+    }
+
     /// Evicts least recently used tiles over the budget, keeping those the
     /// view uses now.
     fn evict_tiles(&mut self) {
-        let budget = super::tile_budget::per_window();
+        let budget = self.tile_share();
         if self.tile_bytes <= budget {
             return;
         }
@@ -2174,6 +2263,23 @@ impl PdfViewer {
         match self.selected_text_in(selection) {
             Some(text) => iced::clipboard::write(text),
             None => Task::none(),
+        }
+    }
+
+    /// Gives up a Copy waiting for `page`, which could not be read, and
+    /// says so: nothing is copied rather than the selection without it.
+    fn copy_failed(&mut self, page: usize) {
+        let Some(selection) = self.pending_copy else {
+            return;
+        };
+        let first = selection.anchor.0.min(selection.focus.0);
+        let last = selection.anchor.0.max(selection.focus.0);
+        if (first..=last).contains(&page) {
+            self.pending_copy = None;
+            self.requests.push(Request::Notice(crate::fl!(
+                "pdf-copy-text-failed",
+                page = self.page_label(page)
+            )));
         }
     }
 
@@ -2481,7 +2587,7 @@ mod tests {
         };
         let cheap = Arc::new(TileCost::default());
         assert_eq!(cheap.slow(), None);
-        timed(&cheap, Duration::from_millis(8)).render(1.0, area).unwrap();
+        timed(&cheap, Duration::from_millis(3)).render(1.0, area).unwrap();
         assert_eq!(cheap.slow(), None, "a first tile loading fonts");
         timed(&cheap, Duration::ZERO).render(1.0, area).unwrap();
         assert_eq!(cheap.slow(), Some(false));
@@ -2492,6 +2598,10 @@ mod tests {
         let big = Arc::new(TileCost::default());
         timed(&big, Duration::from_millis(30)).render(1.0, area).unwrap();
         assert_eq!(big.slow(), Some(true));
+        // A scanned page's first tile takes some 9 ms: found at once.
+        let scanned = Arc::new(TileCost::default());
+        timed(&scanned, Duration::from_millis(9)).render(1.0, area).unwrap();
+        assert_eq!(scanned.slow(), Some(true));
     }
 
     fn parsed(viewer: &mut PdfViewer) {
@@ -2575,11 +2685,14 @@ mod tests {
         );
     }
 
+    /// What a [`Logged`] page drew: page, left, top, and width.
+    type DrawLog = Arc<std::sync::Mutex<Vec<(usize, i32, i32, u32)>>>;
+
     /// A page whose renders are logged, and the first of which can be held
     /// until let go, to see the order the worker really draws in.
     struct Logged {
         page: usize,
-        log: Arc<std::sync::Mutex<Vec<(usize, i32, i32)>>>,
+        log: DrawLog,
         gate: Option<(
             std::sync::mpsc::Sender<()>,
             std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -2600,7 +2713,10 @@ mod tests {
                     .recv_timeout(Duration::from_secs(10))
                     .unwrap();
             }
-            self.log.lock().unwrap().push((self.page, area.x, area.y));
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.page, area.x, area.y, area.width));
             Ok(Bitmap {
                 width: area.width,
                 height: area.height,
@@ -2692,7 +2808,10 @@ mod tests {
             block_on(receiver).unwrap().unwrap();
         }
         let log = log.lock().unwrap();
-        let at = |entry: (usize, i32, i32)| log.iter().position(|logged| *logged == entry);
+        let at = |(page, x, y): (usize, i32, i32)| {
+            log.iter()
+                .position(|logged| (logged.0, logged.1, logged.2) == (page, x, y))
+        };
         let tile = at((key.page, key.x, key.y)).expect("the tile drawn");
         let in_view = log.iter().position(|logged| logged.0 == 99).unwrap();
         let text = log.iter().position(|logged| logged.0 == 98).unwrap();
@@ -2702,6 +2821,128 @@ mod tests {
                 assert!(position > text, "ahead waits for the view's text");
             }
         }
+    }
+
+    /// On a page not yet measured, the tiles that go side by side are drawn
+    /// before the page's small preview, so the preview does not hold up
+    /// the tiles while a scan is being found out.
+    #[test]
+    fn an_unmeasured_page_draws_its_tiles_before_its_preview() {
+        use iced::futures::StreamExt;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (started, held) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let pixel = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let (_dir, mut viewer) = navigation_pdf();
+        viewer.slow_pages = true;
+        // The side-by-side worker is kept busy while the queue is filled.
+        let blocker = Logged {
+            page: 100,
+            log: Arc::clone(&log),
+            gate: Some((started, std::sync::Mutex::new(gate))),
+        };
+        let pool = Arc::clone(&viewer.pool);
+        let blocked = pool.render(Arc::new(blocker), 1.0, pixel, 0, Ticket::new());
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        for page in 0..viewer.page_count() {
+            let display: Arc<dyn PageDisplay> = Arc::new(Logged {
+                page,
+                log: Arc::clone(&log),
+                gate: None,
+            });
+            viewer.displays.insert(page, display);
+            viewer.texts_requested.insert(page);
+        }
+        let tasks = viewer.schedule();
+        let side_by_side: Vec<TileKey> = viewer
+            .tiles_in_flight
+            .keys()
+            .filter(|key| {
+                key.page == 0
+                    && !viewer.serial_in_flight.contains(key)
+                    && !viewer.ahead_in_flight.contains(key)
+            })
+            .copied()
+            .collect();
+        assert!(!side_by_side.is_empty(), "page 0 has tiles in view side by side");
+        assert!(viewer.previews_requested.contains(&0));
+        release.send(()).unwrap();
+        if let Some(mut stream) = iced_runtime::task::into_stream(tasks) {
+            while block_on(stream.next()).is_some() {}
+        }
+        block_on(blocked).unwrap().unwrap();
+        let log = log.lock().unwrap();
+        let preview_width = (PREVIEW_WIDTH).round() as u32;
+        let preview = log
+            .iter()
+            .position(|logged| logged.0 == 0 && logged.3 == preview_width)
+            .expect("the preview drawn");
+        for key in side_by_side {
+            let tile = log
+                .iter()
+                .position(|logged| (logged.0, logged.1, logged.2) == (0, key.x, key.y) && logged.3 != preview_width)
+                .expect("the tile drawn");
+            assert!(tile < preview, "tile at {tile}, preview at {preview}: {log:?}");
+        }
+    }
+
+    /// Tiles drawn ahead and given up once already drawn do not take the
+    /// window past the three quarters of its memory that drawing ahead may
+    /// fill. (After the review's own test.)
+    #[test]
+    fn tiles_given_up_once_drawn_stay_within_the_room_ahead() {
+        use iced::futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.pdf");
+        let pixel = Bitmap {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        };
+        let mut pdf = prev_pdf::PictureDocument::new();
+        for _ in 0..48 {
+            pdf.add(&pixel, Size::new(600.0, 800.0), Rect::new(0.0, 0.0, 1.0, 1.0))
+                .unwrap();
+        }
+        std::fs::write(&path, pdf.finish().unwrap()).unwrap();
+        let (handle, opened) = DocumentHandle::open(Arc::new(MupdfEngine), path);
+        let Opened::Ready(info) = flatten(block_on(opened)).unwrap() else {
+            panic!("expected an unlocked PDF")
+        };
+        let mut viewer = PdfViewer::new(handle, info, RenderPool::new(1));
+        parsed(&mut viewer);
+        let share = 12 * 1024 * 1024;
+        viewer.test_share = Some(share);
+        let start = viewer.view;
+        let mut held = Vec::new();
+        for y in [0.0, 4500.0, 9500.0, 14500.0, 19500.0] {
+            let moved = viewer.update(PdfMessage::ViewChanged(Area { y, ..start }));
+            let again = viewer.schedule();
+            let ahead = viewer.ahead_in_flight.clone();
+            let mut stream = iced_runtime::task::into_stream(Task::batch([moved, again])).unwrap();
+            while let Some(action) = block_on(stream.next()) {
+                if let iced_runtime::Action::Output(message @ PdfMessage::Fresh(..)) = action
+                    && matches!(&message, PdfMessage::Fresh(_, inner)
+                        if matches!(inner.as_ref(), PdfMessage::TileReady(key, _, Some(_)) if ahead.contains(key)))
+                {
+                    held.push(message);
+                }
+            }
+        }
+        assert!(held.len() > 4, "enough drawn ahead to fill the room: {}", held.len());
+        let mut most = 0;
+        for message in held {
+            let _ = viewer.update(message);
+            most = most.max(viewer.tile_bytes);
+        }
+        assert!(most <= share / 4 * 3, "{most} bytes kept, room for {}", share / 4 * 3);
+        let counted: usize = viewer.tiles.values().map(|(_, bytes, _)| bytes).sum();
+        assert_eq!(viewer.tile_bytes, counted);
     }
 
     /// Review point (a): a tile moved between workers is settled only by
@@ -3025,6 +3266,94 @@ mod tests {
         assert!(viewer.texts.contains_key(&2));
     }
 
+    /// A page whose text cannot be read.
+    struct Unreadable;
+
+    impl PageDisplay for Unreadable {
+        fn size(&self) -> Size {
+            Size::new(600.0, 800.0)
+        }
+
+        fn render(&self, _: f32, area: PixelRect) -> prev_pdf::engine::Result<Bitmap> {
+            Ok(Bitmap {
+                width: area.width,
+                height: area.height,
+                pixels: vec![255; (area.width * area.height * 4) as usize],
+            })
+        }
+
+        fn text(&self) -> prev_pdf::engine::Result<TextLayout> {
+            Err(prev_pdf::engine::Error::Engine("cannot read this page".into()))
+        }
+
+        fn search(&self, _: &str) -> prev_pdf::engine::Result<Vec<Quad>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A Copy whose page cannot be read gives up after the one failed read,
+    /// even once the selection is cleared, and says which page it was.
+    /// (After the review's own test.)
+    #[test]
+    fn a_copy_of_an_unreadable_page_stops_and_says_so() {
+        use iced::futures::StreamExt;
+        let (_dir, mut viewer) = navigation_pdf();
+        viewer.displays.insert(0, Arc::new(Unreadable));
+        viewer.select_all();
+        viewer.selection.as_mut().unwrap().focus.0 = 0;
+        let mut task = viewer.copy_selection();
+        let (x, y) = viewer.layout.to_document(0, Point::new(50.0, 50.0)).unwrap();
+        let _ = viewer.text_press(x, y, 1);
+        let _ = viewer.release(x, y);
+        assert!(viewer.selection.is_none());
+        let mut replies = 0;
+        while replies < 5 {
+            let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                break;
+            };
+            let Some(iced_runtime::Action::Output(message)) = block_on(stream.next()) else {
+                break;
+            };
+            replies += 1;
+            task = viewer.update(message);
+        }
+        assert_eq!(replies, 1, "one failed read, not asked for again");
+        assert!(viewer.pending_copy.is_none());
+        let notices: Vec<Request> = viewer
+            .take_requests()
+            .into_iter()
+            .filter(|request| matches!(request, Request::Notice(_)))
+            .collect();
+        assert_eq!(notices.len(), 1);
+        let Request::Notice(notice) = &notices[0] else { unreachable!() };
+        assert!(notice.contains('1'), "names the page: {notice}");
+    }
+
+    /// A Copy waiting for a page that cannot be opened gives up and says
+    /// so, rather than waiting for ever.
+    #[test]
+    fn a_copy_of_a_page_that_cannot_be_opened_stops_and_says_so() {
+        let (_dir, mut viewer) = navigation_pdf();
+        viewer.select_all();
+        let _ = viewer.copy_selection();
+        assert!(viewer.pending_copy.is_some() && viewer.displays_requested.contains(&1));
+        let _ = viewer.update(PdfMessage::DisplayReady(1, None));
+        assert!(viewer.pending_copy.is_none());
+        assert!(
+            viewer
+                .take_requests()
+                .iter()
+                .any(|request| matches!(request, Request::Notice(notice) if notice.contains('2')))
+        );
+        // A page outside a Copy's selection failing leaves the Copy waiting.
+        let (_dir, mut viewer) = navigation_pdf();
+        viewer.select_all();
+        viewer.selection.as_mut().unwrap().focus.0 = 0;
+        let _ = viewer.copy_selection();
+        let _ = viewer.update(PdfMessage::DisplayReady(1, None));
+        assert!(viewer.pending_copy.is_some());
+    }
+
     /// Runs only the text replies among a task's messages.
     fn drain_text(viewer: &mut PdfViewer, task: Task<PdfMessage>) {
         use iced::futures::StreamExt;
@@ -3038,6 +3367,26 @@ mod tests {
                 let _ = viewer.update(message);
             }
         }
+    }
+
+    /// A first read of a page's notes and fields that arrives after an edit
+    /// of the page does not take the edit's notes back.
+    #[test]
+    fn a_late_first_read_of_notes_keeps_the_edited_ones() {
+        use prev_pdf::annotation::{Annotation, Kind, new_id};
+        use prev_pdf::worker::Edit;
+        let (_dir, mut viewer) = navigation_pdf();
+        let before = flatten(block_on(viewer.handle.markup(0))).unwrap();
+        assert!(before.annotations.is_empty());
+        let mut note = Annotation::new(new_id(), Kind::FreeText, Rect::new(40.0, 40.0, 450.0, 120.0));
+        note.contents = "FINAL GRADE".into();
+        let edited = flatten(block_on(viewer.handle.edit(0, Edit::Add(note.clone(), None)))).unwrap();
+        let _ = viewer.update(PdfMessage::Edited(editing::Sent::plain(&viewer), Ok(edited)));
+        assert_eq!(viewer.markup[&0].annotations.len(), 1);
+        let _ = viewer.update(PdfMessage::MarkupReady(0, Some(before)));
+        let annotations = &viewer.markup[&0].annotations;
+        assert_eq!(annotations.len(), 1, "the edited notes kept");
+        assert_eq!(annotations[0].contents, "FINAL GRADE");
     }
 
     /// Review finding 6: two edits' replies arriving in reverse order leave
@@ -3130,6 +3479,22 @@ mod tests {
         let pixels = Some((Handle::from_rgba(1, 1, vec![0; 4]), 4));
         let _ = viewer.update(PdfMessage::TileReady(key, Ticket::new(), pixels));
         assert_eq!(viewer.tiles[&key].2, 0);
+    }
+
+    /// A pinch whose fingers pause for 45 ms between small moves draws
+    /// nothing at the zoom it passes through.
+    #[test]
+    fn a_short_pause_in_a_pinch_draws_nothing() {
+        let (_dir, mut viewer) = navigation_pdf();
+        parsed(&mut viewer);
+        let anchor = (100.0, 100.0);
+        let _ = viewer.update(PdfMessage::Zoom(Zoom::By { factor: 1.02, anchor }));
+        let (_, rested) = viewer.zooming.expect("a zoom moving");
+        viewer.tiles_in_flight.clear();
+        viewer.zooming = Some((Instant::now() - Duration::from_millis(45), rested));
+        let _ = viewer.update(PdfMessage::ZoomStill);
+        assert!(viewer.zooming.is_some(), "still waiting");
+        assert!(viewer.tiles_in_flight.is_empty(), "nothing drawn");
     }
 
     /// A tile drawn ahead is the first to go when memory runs short, and

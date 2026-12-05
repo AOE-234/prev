@@ -2053,6 +2053,8 @@ impl PdfViewer {
                 AgentEdit::MovePages { moving, to } => self.move_pages(&moving, to),
             },
             EditMessage::SetTool(tool) => {
+                #[cfg(target_os = "macos")]
+                self.release_hand();
                 self.edit.drag = None;
                 let commit = self.commit_text();
                 self.edit.tool = tool;

@@ -32,6 +32,7 @@ static HANDLER: Mutex<Option<Handler>> = Mutex::new(None);
 pub fn set_handler(handler: impl Fn(Action) + Send + 'static) {
     *HANDLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(handler));
     MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+        winit::platform::macos::flush_document_scroll();
         if crate::pdf::context_macos::handle_event(event.id.as_ref()) {
             return;
         }
@@ -395,4 +396,55 @@ fn build() -> muda::Result<Menu> {
     }
     window.set_as_windows_menu_for_nsapp();
     Ok(menu)
+}
+
+/// Open the existing File > Share submenu in the window whose button was
+/// pressed. Its original delegate still lists and performs every service.
+pub fn present_share_menu(surface: usize) {
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(window) = NSApplication::sharedApplication(mtm).keyWindow() else {
+        return;
+    };
+    let Some(view) = window.contentView() else {
+        return;
+    };
+    if Retained::as_ptr(&view) as usize != surface {
+        return;
+    }
+    let Some(menu) = native::file_menu(mtm)
+        .and_then(|file| file.itemWithTitle(&NSString::from_str(&crate::fl!("menu-share"))))
+        .and_then(|item| item.submenu())
+    else {
+        return;
+    };
+    let point = view.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    menu.popUpMenuPositioningItem_atLocation_inView(None, point, Some(&view));
+}
+
+#[cfg(test)]
+mod reading_bar_menu_tests {
+    use super::*;
+
+    #[test]
+    fn commands_moved_from_the_pdf_toolbar_keep_their_mac_menu_bindings() {
+        for (identifier, command) in [
+            ("open", Action::Open),
+            ("settings", Action::Settings),
+            ("close", Action::CloseWindow),
+            ("zoom-in", Action::ZoomIn),
+            ("zoom-out", Action::ZoomOut),
+            ("actual-size", Action::ActualSize),
+            ("find", Action::Find),
+            ("find-next", Action::FindNext),
+            ("find-previous", Action::FindPrevious),
+            ("go-to-page", Action::GoToPage),
+        ] {
+            assert!(ACTIONS.contains(&(identifier, command)), "{identifier}");
+        }
+    }
 }

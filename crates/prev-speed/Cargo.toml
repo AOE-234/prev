@@ -23,3 +23,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 default = ["early"]
 # The Mac photo engine's early copies, which older builds lack.
 early = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+iced_wgpu = { version = "0.14", features = ["frame-memory-measurements"] }
+metal = "0.32"
+libc = "0.2"
+objc = "0.2"
+iced_winit = { version = "0.14", default-features = false }

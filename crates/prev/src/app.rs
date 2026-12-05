@@ -34,6 +34,8 @@ mod place_tests;
 #[cfg(target_os = "macos")]
 mod preview_open;
 mod previews_switch;
+#[cfg(target_os = "macos")]
+mod reading_assistant;
 #[cfg(all(test, unix))]
 mod save_tests;
 mod settings_view;
@@ -88,11 +90,6 @@ fn shown_documents(windows: &BTreeMap<window::Id, Window>) -> impl Iterator<Item
 
 /// How long a notice shows before it goes away by itself.
 const NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(10);
-/// How long the interface waits for the recent files to be looked for on
-/// disk before showing the start window without them; they fill in when
-/// the look is done.
-#[cfg(target_os = "macos")]
-const RECENT_FILES_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 /// How long a closing window, or quitting prev, waits for its edits to be
 /// written before it stays open and says so.
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -100,6 +97,8 @@ const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 pub struct Prev {
     /// The window that started the drag under way, told how it ends.
     drag_origin: Option<window::Id>,
+    #[cfg(target_os = "macos")]
+    reading_app_picker: bool,
     /// Whether Ctrl (Control on macOS) is held, which puts drops in the
     /// window's sidebar: among a document's pages, or with an image
     /// window's images.
@@ -115,8 +114,8 @@ pub struct Prev {
     /// Reads of the recent files started, so that only the latest is used.
     #[cfg(target_os = "macos")]
     recent_reads: u64,
-    /// A read slower than `RECENT_FILES_WAIT` still under way, and how
-    /// many files it looks for; no other starts until it ends.
+    /// A read of the recent files under way, and how many files it looks
+    /// for; no other starts until it ends.
     #[cfg(target_os = "macos")]
     recent_slow: Option<usize>,
     /// The recent files were asked for again while that read was under way.
@@ -382,6 +381,11 @@ impl Window {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn pdf_chrome(&self) -> bool {
+        matches!(self.content, Content::Document(Document { pdf: Some(_), .. }))
+    }
+
     /// Notes whether the window is full screen, for its toolbar's button.
     fn show_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
@@ -445,6 +449,8 @@ pub enum Message {
     RecentFilesRead(u64, Option<(Vec<(PathBuf, std::fs::Metadata)>, bool)>),
     WindowOpened(window::Id),
     SurfaceKnown(window::Id, Option<usize>),
+    #[cfg(target_os = "macos")]
+    TitleBarMeasured(window::Id, f32),
     /// The user double-clicked prev's strip under a transparent title bar.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     TitleBarDoubleClicked(window::Id),
@@ -568,6 +574,12 @@ pub enum Message {
     OutsideControlToggled(bool),
     SettingsTab(settings_view::SettingsTab),
     ModelSettings(assistant::ModelMessage),
+    #[cfg(target_os = "macos")]
+    ChooseReadingApp(window::Id),
+    #[cfg(target_os = "macos")]
+    ReadingAppChosen(window::Id, bool, Option<PathBuf>),
+    #[cfg(target_os = "macos")]
+    ReadingAppOpened(window::Id, Result<(), String>),
     /// Open or close a window's assistant panel.
     ToggleAssistant(window::Id),
     Assistant(window::Id, assistant::PanelMessage),
@@ -632,6 +644,8 @@ pub enum Message {
     ShareWaitOver(u64),
     /// Window `id` got the keyboard focus.
     WindowFocused(window::Id),
+    #[cfg(target_os = "macos")]
+    WindowUnfocused(window::Id),
     /// Files chosen in an Open dialog shown with no window open.
     #[cfg(target_os = "macos")]
     OpenChosen(Result<Vec<PathBuf>, String>),
@@ -707,6 +721,8 @@ impl Prev {
     ) -> Self {
         Self {
             drag_origin: None,
+            #[cfg(target_os = "macos")]
+            reading_app_picker: false,
             control: false,
             windows: BTreeMap::new(),
             #[cfg(target_os = "macos")]
@@ -1198,12 +1214,12 @@ impl Prev {
         };
         // The list comes from AppKit here; the files are looked for on
         // disk on a thread of their own, which a file on a sleeping or
-        // network drive can hold up. A read that takes longer than
-        // `RECENT_FILES_WAIT` fills the list when it is done.
+        // network drive can hold up, and the list fills when the look is
+        // done: the interface never waits for the disk.
         let paths = prev::recents_macos::recent_paths();
         self.recent_reads += 1;
         let read = self.recent_reads;
-        let (found, receiver) = std::sync::mpsc::channel();
+        let (found, arrived) = iced::futures::channel::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("prev-recent-files".into())
             .spawn(move || {
@@ -1212,23 +1228,8 @@ impl Prev {
         if spawned.is_err() {
             return Task::none();
         }
-        match receiver.recv_timeout(RECENT_FILES_WAIT) {
-            Ok((files, cut)) => self.set_recent_files(files, cut),
-            Err(_) => {
-                self.recent_slow = Some(wanted);
-                let (forward, arrived) = iced::futures::channel::oneshot::channel();
-                let _ = std::thread::Builder::new()
-                    .name("prev-recent-files-wait".into())
-                    .spawn(move || {
-                        if let Ok(found) = receiver.recv() {
-                            let _ = forward.send(found);
-                        }
-                    });
-                Task::perform(arrived, move |found| {
-                    Message::RecentFilesRead(read, found.ok())
-                })
-            }
-        }
+        self.recent_slow = Some(wanted);
+        Task::perform(arrived, move |found| Message::RecentFilesRead(read, found.ok()))
     }
 
     /// Lists `files` in the start windows, starts the previews of the rows
@@ -1410,10 +1411,16 @@ impl Prev {
 
     fn open_window_with_id(&mut self, content: Content) -> (window::Id, Task<Message>) {
         let (size, min_size) = window_sizes(&content, self.recent().len());
+        let platform = platform_settings();
+        #[cfg(target_os = "macos")]
+        let platform = PlatformSpecific {
+            title_hidden: matches!(&content, Content::Document(Document { pdf: Some(_), .. })),
+            ..platform
+        };
         let (id, opened) = window::open(window::Settings {
             size,
             min_size,
-            platform_specific: platform_settings(),
+            platform_specific: platform,
             // Windows with markup that would be lost ask first.
             exit_on_close_request: false,
             icon: window_icon(),
@@ -1428,6 +1435,19 @@ impl Prev {
             opened
         };
         (id, opened)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_title_bar(&self, id: window::Id, measure: bool) -> Task<Message> {
+        let Some(window) = self.windows.get(&id) else { return Task::none() };
+        let align = window.pdf_chrome() && !window.fullscreen;
+        if !measure && !align { return Task::none(); }
+        with_live_title_bar(id, move |handle| {
+            if align { prev::title_bar_macos::align_reading_buttons(handle); }
+            if measure {
+                Message::TitleBarMeasured(id, prev::title_bar_macos::height(handle))
+            } else { Message::Nothing }
+        })
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -1453,6 +1473,10 @@ impl Prev {
                 if let Content::Document(document) = &mut window.content {
                     if let Some(pdf) = document.pdf.as_mut() {
                         pdf.fit_tile_memory();
+                    }
+                    // An image's Markup is a PDF viewer with its own share.
+                    if let Some(images) = document.images.as_mut() {
+                        images.fit_tile_memory();
                     }
                 }
             }
@@ -1785,6 +1809,10 @@ impl Prev {
                 }
             }
             Message::EscapeCaptured(id) => {
+                #[cfg(target_os = "macos")]
+                if let Some(viewer) = self.pdf_mut(id).and_then(|pdf| pdf.viewer()) {
+                    viewer.release_hand();
+                }
                 // Only the list's own search: Settings and the assistant
                 // have fields of their own over or beside it.
                 let over = self.windows.get(&id).is_some_and(|window| {
@@ -1854,8 +1882,22 @@ impl Prev {
                     (None, _) => Task::none(),
                 }
             }
+            #[cfg(target_os = "macos")]
+            Message::WindowUnfocused(id) => {
+                if let Some(viewer) = self.pdf_mut(id).and_then(|pdf| pdf.viewer()) {
+                    viewer.interrupt_hand_drag();
+                }
+                Task::none()
+            }
             Message::WindowFocused(id) => {
+                #[cfg(target_os = "macos")]
+                if let Some(previous) = self.focused.filter(|old| *old != id)
+                    && let Some(viewer) = self.pdf_mut(previous).and_then(|pdf| pdf.viewer()) {
+                    viewer.interrupt_hand_drag();
+                }
                 self.focused = Some(id);
+                #[cfg(target_os = "macos")]
+                let chrome = self.sync_title_bar(id, false);
                 #[cfg(target_os = "macos")]
                 let refreshed = if self
                     .windows
@@ -1866,6 +1908,8 @@ impl Prev {
                 } else {
                     Task::none()
                 };
+                #[cfg(target_os = "macos")]
+                let refreshed = Task::batch([refreshed, chrome]);
                 #[cfg(not(target_os = "macos"))]
                 let refreshed = Task::none();
                 // Back from the system's own dialogs or settings, where the
@@ -1891,7 +1935,12 @@ impl Prev {
             }
             Message::External(External::Drag(event)) => self.handle_drag(event),
             Message::WindowOpened(id) => Task::batch([
-                window::run(id, wayland_surface)
+                window::run(id, |window| {
+                    let surface = wayland_surface(window);
+                    #[cfg(target_os = "macos")]
+                    if let Some(handle) = surface { prev::dnd::register(handle); }
+                    surface
+                })
                     .map(move |surface| Message::SurfaceKnown(id, surface)),
                 window::scale_factor(id).map(move |scale| Message::ScaleFactor(id, scale)),
                 fit_to_monitor(id),
@@ -1920,6 +1969,8 @@ impl Prev {
                 // Sliding bars and sheets step by whole pixels of it.
                 ui::motion::set_scale_factor(scale);
                 Task::batch([
+                    #[cfg(target_os = "macos")]
+                    self.sync_title_bar(id, false),
                     self.with_pdf(id, |pdf| pdf.set_device_scale(scale)),
                     self.with_images(id, |images| images.set_device_scale(scale)),
                 ])
@@ -1951,7 +2002,12 @@ impl Prev {
             Message::Pdf(id, pdf_window::Message::ToggleAssistant)
             | Message::Image(id, image_window::Message::ToggleAssistant)
             | Message::Markdown(id, markdown::Message::ToggleAssistant)
-            | Message::ToggleAssistant(id) => self.toggle_assistant(id),
+            | Message::ToggleAssistant(id) => {
+                if cfg!(target_os = "macos") && !self.windows.get(&id).and_then(|w| w.assistant.as_ref()).is_some_and(|panel| panel.open) {
+                    return Task::none();
+                }
+                self.toggle_assistant(id)
+            }
             Message::Assistant(id, message) => self.panel_update(id, message),
             Message::Models(models) => {
                 self.models_loaded(models);
@@ -1966,6 +2022,43 @@ impl Prev {
                     Some(message) => self.update_inner(message),
                     None => Task::none(),
                 }
+            }
+            #[cfg(target_os = "macos")]
+            Message::Pdf(id, pdf_window::Message::ReadingBarPressed) => {
+                if self.windows.get(&id).is_some_and(|w| w.pdf_chrome() && !w.fullscreen) {
+                    with_live_title_bar(id, |handle| {
+                        prev::title_bar_macos::reading_bar_pressed(handle);
+                        Message::Nothing
+                    })
+                } else { Task::none() }
+            }
+            #[cfg(target_os = "macos")]
+            Message::Pdf(id, pdf_window::Message::OpenReadingAssistant)
+            | Message::Markdown(id, markdown::Message::OpenReadingAssistant)
+            | Message::Image(id, image_window::Message::OpenReadingAssistant) => {
+                self.reading_assistant(id, false)
+            }
+            #[cfg(target_os = "macos")]
+            Message::ChooseReadingApp(id) => self.reading_assistant(id, true),
+            #[cfg(target_os = "macos")]
+            Message::ReadingAppChosen(id, choose_only, path) => {
+                self.reading_app_chosen(id, choose_only, path)
+            }
+            #[cfg(target_os = "macos")]
+            Message::ReadingAppOpened(id, result) => {
+                if let Err(error) = result
+                    && let Some(window) = self.windows.get_mut(&id)
+                {
+                    window.notice = Some(prev::fl!("reading-launch-error", error = error));
+                }
+                Task::none()
+            }
+            #[cfg(target_os = "macos")]
+            Message::Pdf(id, pdf_window::Message::ShowShareMenu) => {
+                if let Some(surface) = self.windows.get(&id).and_then(|w| w.surface) {
+                    prev::menu_macos::present_share_menu(surface);
+                }
+                Task::none()
             }
             #[cfg(target_os = "macos")]
             Message::Pdf(id, pdf_window::Message::ContextMenu { x, y }) => {
@@ -2026,17 +2119,14 @@ impl Prev {
             Message::SurfaceKnown(id, surface) => {
                 if let Some(window) = self.windows.get_mut(&id) {
                     window.surface = surface;
-                    #[cfg(target_os = "macos")]
-                    {
-                        window.title_bar = prev::title_bar_macos::height(surface.unwrap_or(0));
-                    }
                 }
                 // Drops on Windows go to a target registered on each window;
                 // on macOS each window registers the types it takes.
-                #[cfg(any(windows, target_os = "macos"))]
-                if let Some(handle) = surface {
-                    prev::dnd::register(handle);
-                }
+                #[cfg(windows)]
+                if let Some(handle) = surface { prev::dnd::register(handle); }
+                #[cfg(target_os = "macos")]
+                return self.sync_title_bar(id, true);
+                #[cfg(not(target_os = "macos"))]
                 Task::none()
             }
             Message::WindowClosed(id) => {
@@ -2058,32 +2148,37 @@ impl Prev {
                 }
                 self.exit_if_done()
             }
+            #[cfg(target_os = "macos")]
+            Message::TitleBarMeasured(id, height) => {
+                if let Some(window) = self.windows.get_mut(&id) { window.title_bar = height; }
+                Task::none()
+            }
             Message::TitleBarDoubleClicked(id) => {
                 #[cfg(target_os = "macos")]
-                if let Some(view) = self.windows.get(&id).and_then(|window| window.surface) {
-                    prev::title_bar_macos::double_clicked(view);
-                }
+                return with_live_title_bar(id, |handle| {
+                    prev::title_bar_macos::double_clicked(handle);
+                    Message::Nothing
+                });
                 #[cfg(not(target_os = "macos"))]
-                let _ = id;
-                Task::none()
+                { let _ = id; Task::none() }
             }
             Message::Resized(id, size) => {
                 if let Some(window) = self.windows.get_mut(&id) {
                     window.size = size;
-                    // Entering or leaving full screen resizes the window,
-                    // and the bar leaves or comes back.
-                    #[cfg(target_os = "macos")]
-                    {
-                        window.title_bar =
-                            prev::title_bar_macos::height(window.surface.unwrap_or(0));
-                    }
                 }
-                window::mode(id).map(move |mode| Message::ModeKnown(id, mode))
+                Task::batch([
+                    #[cfg(target_os = "macos")]
+                    self.sync_title_bar(id, true),
+                    window::mode(id).map(move |mode| Message::ModeKnown(id, mode)),
+                ])
             }
             Message::ModeKnown(id, mode) => {
                 if let Some(window) = self.windows.get_mut(&id) {
                     window.show_fullscreen(mode == window::Mode::Fullscreen);
                 }
+                #[cfg(target_os = "macos")]
+                return self.sync_title_bar(id, false);
+                #[cfg(not(target_os = "macos"))]
                 Task::none()
             }
             Message::PointerMoved(id, point) => {
@@ -2324,12 +2419,22 @@ impl Prev {
                 self.save_settings();
                 Task::none()
             }
-            Message::MouseReleased(id) => match self.pdf_mut(id) {
-                Some(pdf) if pdf.wants_release() => self.with_pdf(id, |pdf| {
-                    pdf.update(pdf_window::Message::ThumbnailsReleased)
-                }),
-                _ => Task::none(),
-            },
+            Message::MouseReleased(id) => {
+                // A release may belong to a different window or be captured above the canvas.
+                #[cfg(target_os = "macos")]
+                for window in self.windows.values() {
+                    if let Content::Document(doc) = &window.content
+                        && let Some(viewer) = doc.pdf.as_ref().and_then(|pdf| pdf.viewer()) {
+                        viewer.interrupt_hand_drag();
+                    }
+                }
+                match self.pdf_mut(id) {
+                    Some(pdf) if pdf.wants_release() => self.with_pdf(id, |pdf| {
+                        pdf.update(pdf_window::Message::ThumbnailsReleased)
+                    }),
+                    _ => Task::none(),
+                }
+            }
             Message::Perform(id, action) => self.perform(id, action),
             Message::DialogFinished(id, result) => match result {
                 Ok(paths) => self.open_paths_if_any(paths),
@@ -2589,6 +2694,13 @@ impl Prev {
     /// Runs `action` in window `id`, from its shortcut or a menu item: the
     /// window's document takes it first, then the app.
     fn shortcut(&mut self, id: window::Id, action: Action) -> Task<Message> {
+        #[cfg(target_os = "macos")]
+        if action == Action::Escape
+            && let Some(viewer) = self.pdf_mut(id).and_then(|pdf| pdf.viewer())
+        {
+            viewer.release_hand();
+        }
+        #[cfg(target_os = "macos")]
         if action == Action::Escape
             && let Some(task) = self.answer_prompt(id, false)
         {
@@ -2763,6 +2875,8 @@ impl Prev {
                 (Event::Window(window::Event::Rescaled(scale)), _) => {
                     Some(Message::ScaleFactor(id, scale))
                 }
+                #[cfg(target_os = "macos")]
+                (Event::Window(window::Event::Unfocused), _) => Some(Message::WindowUnfocused(id)),
                 (Event::Window(window::Event::Focused), _) => Some(Message::WindowFocused(id)),
                 (Event::Window(window::Event::Resized(size)), _) => {
                     Some(Message::Resized(id, size))
@@ -2784,10 +2898,23 @@ impl Prev {
         let Some(window) = self.windows.get(&id) else {
             return text("").into();
         };
+        match &window.content {
+            Content::Document(doc) => {
+                let pdf = doc.pdf.as_deref();
+                prev_frame_timing::pacing_document(id, pdf.is_some() || doc.images.is_some());
+                prev_frame_timing::document(
+                    id,
+                    pdf.and_then(PdfWindow::viewer).map(|v| v.page_count()),
+                    pdf.is_some_and(|p| p.sidebar() == Some(prev::pdf::window::Sidebar::Thumbnails)),
+                    self.windows.len(),
+                );
+            }
+            Content::Start(_) => prev_frame_timing::remove(id),
+        }
         // The assistant goes in the window's side, its whole height beside
         // the bars, where the inspector goes; the window carries its
         // messages back.
-        let side = || {
+        let side = move || {
             self.panel_view(id)
                 .map(|panel| panel.map(prev::ui::Outside::new))
         };
@@ -2797,9 +2924,16 @@ impl Prev {
                 beside = self.panel_view(id);
                 with_close(id, self.start_view(id, start))
             }
-            Content::Document(Document { pdf: Some(pdf), .. }) => pdf
-                .view_with(side().map(|panel| panel.map(pdf_window::Message::Side)))
-                .map(move |message| Message::Pdf(id, message)),
+            Content::Document(Document { pdf: Some(pdf), .. }) => {
+                #[cfg(target_os = "macos")]
+                let panel = window.assistant.as_ref().filter(|panel| panel.open).map(|_| {
+                    ui::reading::beside_pdf_bar(window.fullscreen, move || side().into())
+                });
+                #[cfg(not(target_os = "macos"))]
+                let panel = side();
+                pdf.view_with(panel.map(|panel| panel.map(pdf_window::Message::Side)))
+                    .map(move |message| Message::Pdf(id, message))
+            }
             Content::Document(Document {
                 images: Some(images),
                 ..
@@ -2849,9 +2983,13 @@ impl Prev {
         // Room for a transparent system title bar, in the chrome color, so
         // the bar shows prev's toolbar color behind its buttons and title.
         let keep = may_keep(window);
+        #[cfg(target_os = "macos")]
+        let integrated = window.pdf_chrome();
+        #[cfg(not(target_os = "macos"))]
+        let integrated = false;
         #[cfg(not(all(test, target_os = "macos")))]
-        let body = ui::title_strip(
-            window.title_bar,
+        let body = ui::window_title_strip(
+            window.title_bar, integrated,
             Message::TitleBarDoubleClicked(id),
             keep,
             body,
@@ -2860,7 +2998,7 @@ impl Prev {
         // compare.
         #[cfg(all(test, target_os = "macos"))]
         let body = place_tests::title_strip(
-            window.title_bar,
+            window.title_bar, integrated,
             Message::TitleBarDoubleClicked(id),
             keep,
             body,
@@ -3406,6 +3544,18 @@ fn platform_settings() -> PlatformSpecific {
     PlatformSpecific::default()
 }
 
+/// The runtime drops this callback if Close has already removed its window.
+#[cfg(target_os = "macos")]
+fn with_live_title_bar(
+    id: window::Id,
+    action: impl FnOnce(raw_window_handle::WindowHandle<'_>) -> Message + Send + 'static,
+) -> Task<Message> {
+    window::run(id, move |owner| match owner.window_handle() {
+        Ok(handle) => action(handle),
+        Err(_) => Message::Nothing,
+    })
+}
+
 /// The window's `wl_surface` pointer on Wayland, or its HWND on Windows:
 /// what drag events name the window by.
 fn wayland_surface(window: &dyn window::Window) -> Option<usize> {
@@ -3643,6 +3793,29 @@ mod tests {
         assert!(prev.recent_files.is_empty());
         assert!(!prev.recent_again);
         assert!(prev.recent_reads > reads);
+    }
+
+    /// The interface never waits for the recent files to be looked for on
+    /// disk: the list fills when the look's message comes back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_recent_files_are_looked_for_without_waiting() {
+        use iced::futures::{StreamExt, executor::block_on};
+        let mut prev = bare(false);
+        let task = prev.refresh_recent_files();
+        let read = prev.recent_reads;
+        assert!(prev.recent_slow.is_some(), "under way, not waited for");
+        let mut stream = iced_runtime::task::into_stream(task).expect("a message to come");
+        let message = loop {
+            match block_on(stream.next()) {
+                Some(iced_runtime::Action::Output(message)) => break message,
+                Some(_) => {}
+                None => panic!("no answer"),
+            }
+        };
+        assert!(matches!(message, Message::RecentFilesRead(r, Some(_)) if r == read));
+        let _ = prev.update(message);
+        assert!(prev.recent_slow.is_none());
     }
 
     #[cfg(target_os = "macos")]

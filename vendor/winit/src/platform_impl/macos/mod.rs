@@ -12,6 +12,7 @@ mod menu;
 mod monitor;
 mod observer;
 mod view;
+pub(crate) use view::{flush_document_scroll, take_document_scroll};
 mod window;
 mod window_delegate;
 

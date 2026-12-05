@@ -113,7 +113,7 @@ impl Prev {
         let mut content = match self.settings_tab {
             SettingsTab::General => self.general_settings(),
             SettingsTab::Appearance => self.appearance_settings(),
-            SettingsTab::Assistant => self.assistant_settings(),
+            SettingsTab::Assistant => self.assistant_settings(id),
             SettingsTab::Agents => self.agent_settings(),
             SettingsTab::Storage => self.storage_settings(),
         };
@@ -337,7 +337,7 @@ impl Prev {
     }
 
     /// The models the assistant panel can use, and adding one.
-    fn assistant_settings(&self) -> iced::widget::Column<'_, Message> {
+    fn assistant_settings(&self, _id: window::Id) -> iced::widget::Column<'_, Message> {
         use super::assistant::{
             ContextSize, Found, ModelMessage, ProviderChoice, choice_of, context_sizes,
             provider_label, shown_name,
@@ -354,6 +354,30 @@ impl Prev {
                 .size(ui::button::Size::ExtraSmall)
         };
         let mut models = column![note(prev::fl!("settings-assistant-note"))].spacing(8);
+        #[cfg(target_os = "macos")]
+        {
+            let chosen = self
+                .settings
+                .reading_assistant_app
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| prev::fl!("reading-no-app"));
+            let app_row = row![
+                ui::styled(chosen, Type::BodyMedium),
+                space::horizontal(),
+                ui::button(Kind::Text, prev::fl!("reading-choose-app"))
+                    .on_press(Message::ChooseReadingApp(_id))
+            ]
+            .align_y(Center);
+            models = column![
+                component::section(prev::fl!("reading-assistant-app")),
+                app_row,
+                models
+            ]
+            .spacing(8);
+        }
         if self.assistant_models.is_empty() {
             models = models.push(note(prev::fl!("settings-assistant-none")));
         }

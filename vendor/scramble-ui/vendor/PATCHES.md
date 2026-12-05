@@ -66,8 +66,8 @@ or drop the vendored copies if iced handles right to left text input.
 
 ## winit 0.30.13
 
-The same copy prev carries in its own `vendor/winit`, from crates.io with
-prev's changes. License: Apache-2.0 (see `winit/LICENSE`).
+This checkout uses prev's copy in `vendor/winit`, from crates.io with
+prev's changes. License: Apache-2.0 (see prev's `vendor/winit/LICENSE`).
 
 **Why:** X11 and Wayland tell every client which of the keymap's layouts
 is active, but winit keeps it to itself. `src/input.rs` reads it to set
@@ -86,4 +86,4 @@ the side an empty text field starts on.
 The copy also has prev's macOS changes, described in prev's
 `vendor/PATCHES.md`. Files to open and drags act only when an app sets
 their hooks; the menu bar, cursor and appearance fixes apply to every
-iced app on macOS. The full diff is `winit.patch`.
+iced app on macOS. The full diff is prev's `vendor/winit.patch`.

@@ -90,7 +90,7 @@ const APRICOT: Warm = Warm {
     field: rgb(0xFF, 0xE3, 0xCC),
 };
 
-/// A warm, low-contrast palette: near-white
+/// Near-white
 /// pages, barely-there bars and fills, terracotta kept for small accents.
 const SAND: Warm = Warm {
     page: rgb(0xFA, 0xF7, 0xF3),

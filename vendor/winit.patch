@@ -1,17 +1,73 @@
-diff -ruN '--exclude=hand_cursors' a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	1969-12-31 17:00:01
-+++ b/Cargo.toml	2026-12-01 23:10:42
-@@ -509,6 +509,7 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-03 23:17:21
++++ b/Cargo.toml	2026-12-03 23:17:21
+@@ -507,8 +507,11 @@
+     "NSPathUtilities",
+     "NSProcessInfo",
      "NSRunLoop",
++    "NSTimer",
++    "NSDate",
      "NSString",
      "NSThread",
 +    "NSURL",
      "NSValue",
  ]
  
-diff -ruN '--exclude=hand_cursors' a/src/platform/drag_drop.rs b/src/platform/drag_drop.rs
+@@ -551,3 +554,8 @@
+     "Win32_UI_TextServices",
+     "Win32_UI_WindowsAndMessaging",
+ ]
++
++[target.'cfg(target_os = "macos")'.dependencies.objc2-quartz-core]
++version = "0.2.2"
++default-features = false
++features = ["std", "CADisplayLink", "CAFrameRateRange"]
+diff -ruN a/src/event.rs b/src/event.rs
+--- a/src/event.rs	2026-12-03 23:17:21
++++ b/src/event.rs	2026-12-03 23:17:21
+@@ -147,9 +147,39 @@
+     Init,
+ }
+ 
++/// A native Mac input sample. The synthetic Command-wheel used by Iced for a
++/// pinch belongs to the same sample as the native magnification event.
++#[cfg(macos_platform)]
++#[derive(Debug, Clone, PartialEq)]
++pub struct MacScrollSample {
++    pub received: Instant,
++    pub delta: MouseScrollDelta,
++    pub magnification: Option<f64>,
++    pub touch_phase: usize,
++    pub momentum_phase: usize,
++    pub events: Vec<WindowEvent>,
++}
++
++#[cfg(macos_platform)]
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct MacRefresh {
++    pub tick: Instant,
++    pub callback: Instant,
++    pub target: Instant,
++}
++
+ /// Describes an event from a [`Window`].
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum WindowEvent {
++    /// A physical gesture delivered to the recorder before widget processing.
++    #[cfg(macos_platform)]
++    MacScrollReceived { sample: MacScrollSample },
++    /// Ordered gesture samples, drained at a refresh or an immediate input barrier.
++    #[cfg(macos_platform)]
++    MacScrollBatch {
++        samples: Vec<MacScrollSample>,
++        refresh: Option<MacRefresh>,
++    },
+     /// The activation token was delivered back and now could be used.
+     #[cfg_attr(not(any(x11_platform, wayland_platform)), allow(rustdoc::broken_intra_doc_links))]
+     /// Delivered in response to [`request_activation_token`].
+diff -ruN a/src/platform/drag_drop.rs b/src/platform/drag_drop.rs
 --- a/src/platform/drag_drop.rs	1969-12-31 17:00:00
-+++ b/src/platform/drag_drop.rs	2026-12-01 23:10:42
++++ b/src/platform/drag_drop.rs	2026-12-03 23:17:21
 @@ -0,0 +1,37 @@
 +//! prev: drags over a window, for the application to handle itself.
 +//!
@@ -50,9 +106,9 @@ diff -ruN '--exclude=hand_cursors' a/src/platform/drag_drop.rs b/src/platform/dr
 +    let hook = HOOK.read().unwrap_or_else(|e| e.into_inner());
 +    hook.as_ref().map(|hook| hook(phase, window, info))
 +}
-diff -ruN '--exclude=hand_cursors' a/src/platform/force_click.rs b/src/platform/force_click.rs
+diff -ruN a/src/platform/force_click.rs b/src/platform/force_click.rs
 --- a/src/platform/force_click.rs	1969-12-31 17:00:00
-+++ b/src/platform/force_click.rs	2026-12-02 15:50:22
++++ b/src/platform/force_click.rs	2026-12-03 23:17:21
 @@ -0,0 +1,27 @@
 +//! prev: a force click on a trackpad, for Look Up and link previews.
 +//!
@@ -81,9 +137,9 @@ diff -ruN '--exclude=hand_cursors' a/src/platform/force_click.rs b/src/platform/
 +    }
 +    forced
 +}
-diff -ruN '--exclude=hand_cursors' a/src/platform/keyboard_layout.rs b/src/platform/keyboard_layout.rs
+diff -ruN a/src/platform/keyboard_layout.rs b/src/platform/keyboard_layout.rs
 --- a/src/platform/keyboard_layout.rs	1969-12-31 17:00:00
-+++ b/src/platform/keyboard_layout.rs	2026-12-01 23:10:42
++++ b/src/platform/keyboard_layout.rs	2026-12-03 23:17:21
 @@ -0,0 +1,20 @@
 +//! prev: the keyboard layout the user is typing with.
 +//!
@@ -105,9 +161,139 @@ diff -ruN '--exclude=hand_cursors' a/src/platform/keyboard_layout.rs b/src/platf
 +pub(crate) fn publish(letters: String) {
 +    *LETTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(letters);
 +}
-diff -ruN '--exclude=hand_cursors' a/src/platform/mod.rs b/src/platform/mod.rs
---- a/src/platform/mod.rs	2006-07-23 19:21:28
-+++ b/src/platform/mod.rs	2026-12-02 15:50:22
+diff -ruN a/src/platform/macos/pacing.rs b/src/platform/macos/pacing.rs
+--- a/src/platform/macos/pacing.rs	1969-12-31 17:00:00
++++ b/src/platform/macos/pacing.rs	2026-12-03 23:17:21
+@@ -0,0 +1,75 @@
++//! The input waiting for one document's display link. A packet retains the
++//! native phase and its derived events. Numeric summation here would lose
++//! intermediate clamps, scroll direction reversals or a change in zoom anchor.
++use std::time::{Duration, Instant};
++
++use crate::event::{MacScrollSample, WindowEvent};
++
++#[derive(Debug, Default)]
++pub struct ScrollQueue {
++    deadline: Option<Instant>,
++    samples: Vec<MacScrollSample>,
++}
++
++impl ScrollQueue {
++    pub fn arm(&mut self, now: Instant) {
++        self.deadline = now.checked_add(Duration::from_secs(1));
++    }
++
++    pub fn push(&mut self, sample: MacScrollSample) {
++        self.samples.push(sample);
++    }
++
++    pub fn remaining(&self, now: Instant) -> Duration {
++        self.deadline
++            .map_or(Duration::ZERO, |end| end.saturating_duration_since(now))
++    }
++
++    pub fn needs_tick(&self, now: Instant) -> bool {
++        !self.samples.is_empty() || self.deadline.is_some_and(|end| now < end)
++    }
++
++    pub fn stop(&mut self) {
++        self.deadline = None;
++    }
++
++    /// Both a display tick and an immediate command take the same FIFO.
++    pub fn drain(&mut self) -> Vec<MacScrollSample> {
++        std::mem::take(&mut self.samples)
++    }
++}
++
++/// Iced supplies a single cursor to each widget dispatch. Keep the exact event
++/// order and split only at changes of anchor, before the shared app update.
++pub struct WidgetInput {
++    pub event: WindowEvent,
++    /// Synthetic Command modifiers wrap a pinch for the widget only. Broadcasting
++    /// them as physical key changes would wake windows through app subscriptions.
++    pub broadcast: bool,
++}
++
++pub fn ordered_groups(samples: Vec<MacScrollSample>) -> Vec<Vec<WidgetInput>> {
++    let mut result = Vec::new();
++    let mut events = Vec::new();
++    let mut anchor = None;
++    for sample in samples {
++        let position = sample.events.iter().find_map(|event| match event {
++            WindowEvent::CursorMoved { position, .. } => Some(*position),
++            _ => None,
++        });
++        if !events.is_empty() && position != anchor {
++            result.push(std::mem::take(&mut events));
++        }
++        anchor = position;
++        let mut compatibility = false;
++        for event in sample.events {
++            compatibility |= matches!(event, WindowEvent::PinchGesture { .. });
++            let broadcast = !(compatibility && matches!(event, WindowEvent::ModifiersChanged(_)));
++            events.push(WidgetInput { event, broadcast });
++        }
++    }
++    if !events.is_empty() {
++        result.push(events);
++    }
++    result
++}
+diff -ruN a/src/platform/macos.rs b/src/platform/macos.rs
+--- a/src/platform/macos.rs	2026-12-03 23:17:21
++++ b/src/platform/macos.rs	2026-12-03 23:17:21
+@@ -91,8 +91,27 @@
+ use crate::monitor::MonitorHandle;
+ use crate::window::{Window, WindowAttributes};
+ 
+-/// Additional methods on [`Window`] that are specific to MacOS.
++/// Flush prior gestures synchronously before a native menu forwards a command.
++pub fn flush_document_scroll() {
++    crate::platform_impl::flush_document_scroll();
++}
++
++/// Take pending input at dispatch of an out-of-band command on the main thread.
++pub fn take_document_scroll(
++) -> Option<(crate::window::WindowId, Vec<crate::event::MacScrollSample>)> {
++    crate::platform_impl::take_document_scroll()
++}
++
++pub mod pacing;
++
++/// Additional window operations on macOS.
+ pub trait WindowExtMacOS {
++    /// Enable display-paced wheel and pinch handling for this document.
++    fn set_document_pacing(&self, enabled: bool);
++    /// Keep presenting during a widget animation and for its one-second tail.
++    fn animate_document(&self);
++    /// Whether the window currently has a running display link.
++    fn document_link_running(&self) -> bool;
+     /// Returns whether or not the window is in simple fullscreen mode.
+     fn simple_fullscreen(&self) -> bool;
+ 
+@@ -173,6 +192,18 @@
+ }
+ 
+ impl WindowExtMacOS for Window {
++    fn set_document_pacing(&self, enabled: bool) {
++        self.window
++            .maybe_wait_on_main(|w| w.set_document_pacing(enabled));
++    }
++    fn animate_document(&self) {
++        self.window.maybe_wait_on_main(|w| w.animate_document());
++    }
++    fn document_link_running(&self) -> bool {
++        self.window
++            .maybe_wait_on_main(|w| w.document_link_running())
++    }
++
+     #[inline]
+     fn simple_fullscreen(&self) -> bool {
+         self.window.maybe_wait_on_main(|w| w.simple_fullscreen())
+diff -ruN a/src/platform/mod.rs b/src/platform/mod.rs
+--- a/src/platform/mod.rs	2026-12-03 23:17:21
++++ b/src/platform/mod.rs	2026-12-03 23:17:21
 @@ -11,6 +11,16 @@
  #[cfg(any(orbital_platform, docsrs))]
  pub mod orbital;
@@ -125,9 +311,9 @@ diff -ruN '--exclude=hand_cursors' a/src/platform/mod.rs b/src/platform/mod.rs
  pub mod startup_notify;
  #[cfg(any(wayland_platform, docsrs))]
  pub mod wayland;
-diff -ruN '--exclude=hand_cursors' a/src/platform/open_files.rs b/src/platform/open_files.rs
+diff -ruN a/src/platform/open_files.rs b/src/platform/open_files.rs
 --- a/src/platform/open_files.rs	1969-12-31 17:00:00
-+++ b/src/platform/open_files.rs	2026-12-01 23:10:42
++++ b/src/platform/open_files.rs	2026-12-03 23:17:21
 @@ -0,0 +1,35 @@
 +//! prev: files macOS asks the application to open.
 +//!
@@ -164,9 +350,9 @@ diff -ruN '--exclude=hand_cursors' a/src/platform/open_files.rs b/src/platform/o
 +        None => PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(paths),
 +    }
 +}
-diff -ruN '--exclude=hand_cursors' a/src/platform/pinch.rs b/src/platform/pinch.rs
+diff -ruN a/src/platform/pinch.rs b/src/platform/pinch.rs
 --- a/src/platform/pinch.rs	1969-12-31 17:00:00
-+++ b/src/platform/pinch.rs	2026-12-02 14:58:51
++++ b/src/platform/pinch.rs	2026-12-03 23:17:21
 @@ -0,0 +1,20 @@
 +//! prev: whether a trackpad pinch zooms what is under the pointer.
 +//!
@@ -188,9 +374,9 @@ diff -ruN '--exclude=hand_cursors' a/src/platform/pinch.rs b/src/platform/pinch.
 +pub(crate) fn zooms() -> bool {
 +    ZOOMS.load(Ordering::Relaxed)
 +}
-diff -ruN '--exclude=hand_cursors' a/src/platform_impl/linux/common/xkb/state.rs b/src/platform_impl/linux/common/xkb/state.rs
---- a/src/platform_impl/linux/common/xkb/state.rs	2006-07-23 19:21:28
-+++ b/src/platform_impl/linux/common/xkb/state.rs	2026-12-01 23:10:42
+diff -ruN a/src/platform_impl/linux/common/xkb/state.rs b/src/platform_impl/linux/common/xkb/state.rs
+--- a/src/platform_impl/linux/common/xkb/state.rs	2026-12-03 23:17:21
++++ b/src/platform_impl/linux/common/xkb/state.rs	2026-12-03 23:17:21
 @@ -7,7 +7,8 @@
  #[cfg(x11_platform)]
  use x11_dl::xlib_xcb::xcb_connection_t;
@@ -279,9 +465,9 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/linux/common/xkb/state.rs
          }
      }
  
-diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
---- a/src/platform_impl/macos/app_state.rs	2006-07-23 19:21:28
-+++ b/src/platform_impl/macos/app_state.rs	2026-12-01 23:10:42
+diff -ruN a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
+--- a/src/platform_impl/macos/app_state.rs	2026-12-03 23:17:21
++++ b/src/platform_impl/macos/app_state.rs	2026-12-03 23:17:21
 @@ -8,7 +8,9 @@
  use objc2_app_kit::{
      NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSRunningApplication,
@@ -293,7 +479,16 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/app_state.rs b/src/
  
  use super::event_handler::EventHandler;
  use super::event_loop::{notify_windows_of_exit, stop_app_immediately, ActiveEventLoop, PanicInfo};
-@@ -70,6 +72,19 @@
+@@ -66,10 +68,28 @@
+             self.did_finish_launching(notification)
+         }
+ 
++        #[method(applicationDidResignActive:)]
++        fn app_did_resign_active(&self, _: &NSNotification) {
++            super::view::stop_document_scroll();
++        }
++
+         #[method(applicationWillTerminate:)]
          fn app_will_terminate(&self, notification: &NSNotification) {
              self.will_terminate(notification)
          }
@@ -313,7 +508,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/app_state.rs b/src/
      }
  );
  
-@@ -136,7 +151,9 @@
+@@ -136,7 +156,9 @@
          #[allow(deprecated)]
          app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);
  
@@ -324,10 +519,330 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/app_state.rs b/src/
              // The menubar initialization should be before the `NewEvents` event, to allow
              // overriding of the default menu even if it's created
              menu::initialize(&app);
-diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
---- a/src/platform_impl/macos/view.rs	2006-07-23 19:21:28
-+++ b/src/platform_impl/macos/view.rs	2026-12-02 15:50:22
-@@ -24,7 +24,7 @@
+@@ -262,11 +284,26 @@
+         self.ivars().control_flow.get()
+     }
+ 
++    pub(super) fn can_deliver_tick(&self) -> bool {
++        self.ivars().event_handler.ready()
++            && !self.ivars().event_handler.in_use()
++            && self.is_running()
++    }
++
+     pub fn maybe_queue_window_event(&self, window_id: WindowId, event: WindowEvent) {
++        if !matches!(
++            event,
++            WindowEvent::MacScrollBatch { .. }
++                | WindowEvent::MacScrollReceived { .. }
++                | WindowEvent::RedrawRequested
++        ) {
++            super::view::flush_document_scroll();
++        }
+         self.maybe_queue_event(Event::WindowEvent { window_id: RootWindowId(window_id), event });
+     }
+ 
+     pub fn handle_window_event(&self, window_id: WindowId, event: WindowEvent) {
++        super::view::flush_document_scroll();
+         self.handle_event(Event::WindowEvent { window_id: RootWindowId(window_id), event });
+     }
+ 
+diff -ruN a/src/platform_impl/macos/mod.rs b/src/platform_impl/macos/mod.rs
+--- a/src/platform_impl/macos/mod.rs	2026-12-03 23:17:21
++++ b/src/platform_impl/macos/mod.rs	2026-12-03 23:17:21
+@@ -12,6 +12,7 @@
+ mod monitor;
+ mod observer;
+ mod view;
++pub(crate) use view::{flush_document_scroll, take_document_scroll};
+ mod window;
+ mod window_delegate;
+ 
+diff -ruN a/src/platform_impl/macos/view/display_link.rs b/src/platform_impl/macos/view/display_link.rs
+--- a/src/platform_impl/macos/view/display_link.rs	1969-12-31 17:00:00
++++ b/src/platform_impl/macos/view/display_link.rs	2026-12-03 23:17:21
+@@ -0,0 +1,267 @@
++//! One main-run-loop display link for the key document view.
++use super::*;
++use objc2_quartz_core::CAFrameRateRange;
++
++#[link(name = "QuartzCore", kind = "framework")]
++extern "C" {
++    fn CACurrentMediaTime() -> f64;
++}
++
++thread_local! {
++    // Key windows are mutually exclusive. A weak reference cannot keep a
++    // document or its display link alive across close.
++    static ACTIVE_VIEW: RefCell<Option<WeakId<WinitView>>> = const { RefCell::new(None) };
++}
++
++fn active_view() -> Option<Retained<WinitView>> {
++    ACTIVE_VIEW.with(|view| view.borrow().as_ref().and_then(WeakId::load))
++}
++
++pub(crate) fn take_document_scroll(
++) -> Option<(crate::window::WindowId, Vec<crate::event::MacScrollSample>)> {
++    let view = active_view()?;
++    let samples = view.ivars().pending.borrow_mut().drain();
++    (!samples.is_empty()).then(|| (crate::window::WindowId(view.window().id()), samples))
++}
++
++pub(crate) fn flush_document_scroll() {
++    if let Some(view) = active_view() {
++        view.drain_scroll(None);
++    }
++}
++
++pub(crate) fn stop_document_scroll() {
++    if let Some(view) = active_view() {
++        view.stop_display_link();
++    }
++}
++
++impl WinitView {
++    pub(super) fn on_display_tick(&self, link: &CADisplayLink) {
++        if !self
++            .ivars()
++            .link
++            .borrow()
++            .as_ref()
++            .is_some_and(|active| std::ptr::eq(&**active, link))
++        {
++            return;
++        }
++        let now = std::time::Instant::now();
++        if !self.ivars().pending.borrow().needs_tick(now) {
++            self.stop_display_link();
++            return;
++        }
++        // A nested AppKit run loop may call while Iced is busy. Keep the
++        // pending samples for the next fresh tick instead of queueing a burst.
++        if !self.ivars().app_delegate.can_deliver_tick() {
++            return;
++        }
++        // Core Animation times share the CACurrentMediaTime clock. Convert
++        // both against one clock sample; target is the intended next refresh.
++        let (current, stamp, target): (f64, f64, f64) = unsafe {
++            (
++                CACurrentMediaTime(),
++                link.timestamp(),
++                link.targetTimestamp(),
++            )
++        };
++        let instant = |seconds: f64| {
++            let delta = seconds - current;
++            let span = std::time::Duration::try_from_secs_f64(delta.abs()).ok()?;
++            if delta < 0.0 {
++                now.checked_sub(span)
++            } else {
++                now.checked_add(span)
++            }
++        };
++        if let (Some(tick), Some(target)) = (instant(stamp), instant(target)) {
++            self.drain_scroll(Some(crate::event::MacRefresh {
++                tick,
++                callback: now,
++                target,
++            }));
++        }
++    }
++
++    pub(crate) fn set_document_pacing(&self, enabled: bool) {
++        if self.ivars().pacing_enabled.replace(enabled) && !enabled {
++            self.stop_display_link();
++        }
++    }
++
++    pub(crate) fn link_running(&self) -> bool {
++        self.ivars().link.borrow().is_some()
++    }
++
++    pub(in super::super) fn update_display_rate(&self) {
++        if let Some(link) = self.ivars().link.borrow().as_ref() {
++            if let Some(screen) = self.window().screen() {
++                unsafe {
++                    let rate = screen.maximumFramesPerSecond() as f32;
++                    if rate > 0.0 {
++                        link.setPreferredFrameRateRange(CAFrameRateRange {
++                            minimum: rate,
++                            maximum: rate,
++                            preferred: rate,
++                        });
++                    }
++                }
++            }
++        }
++    }
++
++    pub(crate) fn arm_display_link(&self) -> bool {
++        if !self.ivars().pacing_enabled.get() {
++            return false;
++        }
++        self.ivars()
++            .pending
++            .borrow_mut()
++            .arm(std::time::Instant::now());
++        if self.link_running() {
++            return true;
++        }
++        let window = self.window();
++        // Older systems and offscreen windows take the original event path.
++        if !self.respondsToSelector(sel!(displayLinkWithTarget:selector:))
++            || !window.isKeyWindow()
++            || window.isMiniaturized()
++            || !window
++                .occlusionState()
++                .contains(objc2_app_kit::NSWindowOcclusionState::Visible)
++            || !unsafe { NSApplication::sharedApplication(MainThreadMarker::from(self)).isActive() }
++        {
++            return false;
++        }
++        unsafe {
++            let link: Option<Retained<CADisplayLink>> =
++                msg_send_id![self, displayLinkWithTarget:self selector:sel!(prevDisplayTick:)];
++            let Some(link) = link else { return false };
++            stop_document_scroll();
++            let run_loop = objc2_foundation::NSRunLoop::mainRunLoop();
++            link.addToRunLoop_forMode(&run_loop, objc2_foundation::NSRunLoopCommonModes);
++            self.ivars().link.replace(Some(link));
++        }
++        ACTIVE_VIEW.with(|slot| slot.replace(Some(WeakId::new(&self.retain()))));
++        self.update_display_rate();
++        self.arm_expiry(std::time::Duration::from_secs(1));
++        true
++    }
++
++    // A view that goes off-screen can stop receiving callbacks altogether.
++    // Maintain one one-shot expiry. Fresh input moves only the cheap Rust
++    // deadline; the timer reschedules itself if that deadline has moved.
++    fn arm_expiry(&self, remaining: std::time::Duration) {
++        unsafe {
++            let timer =
++                objc2_foundation::NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
++                    remaining.as_secs_f64(),
++                    self,
++                    sel!(prevScrollExpiry:),
++                    None,
++                    false,
++                );
++            objc2_foundation::NSRunLoop::mainRunLoop()
++                .addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
++            self.ivars().expiry.replace(Some(timer));
++        }
++    }
++
++    pub(super) fn check_expiry(&self, timer: &objc2_foundation::NSTimer) {
++        if !self
++            .ivars()
++            .expiry
++            .borrow()
++            .as_ref()
++            .is_some_and(|active| std::ptr::eq(&**active, timer))
++        {
++            return;
++        }
++        self.ivars().expiry.take();
++        let remaining = self
++            .ivars()
++            .pending
++            .borrow()
++            .remaining(std::time::Instant::now());
++        if remaining.is_zero() {
++            self.stop_display_link();
++        } else {
++            self.arm_expiry(remaining);
++        }
++    }
++
++    pub(in super::super) fn stop_display_link(&self) {
++        if let Some(timer) = self.ivars().expiry.take() {
++            unsafe {
++                timer.invalidate();
++            }
++        }
++
++        self.ivars().pending.borrow_mut().stop();
++        let link = self.ivars().link.take();
++        if let Some(link) = link {
++            // Unhook before dispatch: a command may close or replace the view.
++            unsafe {
++                link.invalidate();
++            }
++            ACTIVE_VIEW.with(|slot| {
++                if slot
++                    .borrow()
++                    .as_ref()
++                    .and_then(WeakId::load)
++                    .is_some_and(|v| std::ptr::eq(&*v, self))
++                {
++                    slot.take();
++                }
++            });
++            if self.drain_scroll(None) {
++                // The last callback may never have arrived after a display change.
++                self.ivars().app_delegate.queue_redraw(self.window().id());
++            }
++        }
++    }
++
++    pub(super) fn begin_scroll(
++        &self,
++        event: &NSEvent,
++        delta: MouseScrollDelta,
++        magnification: Option<f64>,
++    ) {
++        let sample = crate::event::MacScrollSample {
++            received: std::time::Instant::now(),
++            delta,
++            magnification,
++            touch_phase: unsafe { event.phase().0 },
++            momentum_phase: unsafe { event.momentumPhase().0 },
++            events: Vec::new(),
++        };
++        let timed = self.arm_display_link();
++        if timed {
++            // A physical modifier change is independent input. Flush the old
++            // samples before tagging this receipt with the new modifier state.
++            self.update_modifiers(event, false);
++        }
++        self.queue_event(WindowEvent::MacScrollReceived {
++            sample: sample.clone(),
++        });
++        if timed {
++            self.ivars().captured.replace(Some(sample));
++        }
++    }
++
++    pub(super) fn finish_scroll(&self) {
++        if let Some(sample) = self.ivars().captured.take() {
++            self.ivars().pending.borrow_mut().push(sample);
++        }
++    }
++
++    fn drain_scroll(&self, refresh: Option<crate::event::MacRefresh>) -> bool {
++        let samples = self.ivars().pending.borrow_mut().drain();
++        if !samples.is_empty() || refresh.is_some() {
++            self.queue_event(WindowEvent::MacScrollBatch { samples, refresh });
++            return true;
++        }
++        false
++    }
++}
+diff -ruN a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+--- a/src/platform_impl/macos/view.rs	2026-12-03 23:17:21
++++ b/src/platform_impl/macos/view.rs	2026-12-03 23:17:21
+@@ -16,6 +16,10 @@
+     NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger,
+ };
+ 
++use objc2_quartz_core::CADisplayLink;
++mod display_link;
++pub(crate) use display_link::{flush_document_scroll, stop_document_scroll, take_document_scroll};
++
+ use super::app_state::ApplicationDelegate;
+ use super::cursor::{default_cursor, invisible_cursor};
+ use super::event::{
+@@ -24,7 +28,7 @@
  };
  use super::window::WinitWindow;
  use super::DEVICE_ID;
@@ -336,7 +851,36 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
  use crate::event::{
      DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
      WindowEvent,
-@@ -524,6 +524,29 @@
+@@ -113,6 +117,11 @@
+     /// Strong reference to the global application state.
+     app_delegate: Retained<ApplicationDelegate>,
+ 
++    pacing_enabled: Cell<bool>,
++    link: RefCell<Option<Retained<CADisplayLink>>>,
++    expiry: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
++    captured: RefCell<Option<crate::event::MacScrollSample>>,
++    pending: RefCell<crate::platform::macos::pacing::ScrollQueue>,
+     cursor_state: RefCell<CursorState>,
+     ime_position: Cell<NSPoint>,
+     ime_size: Cell<NSSize>,
+@@ -156,6 +165,16 @@
+     }
+ 
+     unsafe impl WinitView {
++        #[method(prevScrollExpiry:)]
++        fn scroll_expiry(&self, timer: &objc2_foundation::NSTimer) {
++            self.check_expiry(timer);
++        }
++
++        #[method(prevDisplayTick:)]
++        fn display_tick(&self, link: &CADisplayLink) {
++            self.on_display_tick(link);
++        }
++
+         #[method(isFlipped)]
+         fn is_flipped(&self) -> bool {
+             // `winit` uses the upper-left corner as the origin.
+@@ -524,6 +543,29 @@
              self.update_modifiers(event, true);
          }
  
@@ -366,7 +910,12 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
          #[method(insertTab:)]
          fn insert_tab(&self, _sender: Option<&AnyObject>) {
              trace_scope!("insertTab:");
-@@ -668,8 +691,10 @@
+@@ -663,18 +705,21 @@
+         fn scroll_wheel(&self, event: &NSEvent) {
+             trace_scope!("scrollWheel:");
+ 
+-            self.mouse_motion(event);
+-
              let delta = {
                  let (x, y) = unsafe { (event.scrollingDeltaX(), event.scrollingDeltaY()) };
                  if unsafe { event.hasPreciseScrollingDeltas() } {
@@ -379,12 +928,48 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
                  } else {
                      MouseScrollDelta::LineDelta(x as f32, y as f32)
                  }
-@@ -715,11 +740,15 @@
-                 _ => return,
              };
  
++            self.begin_scroll(event, delta, None);
++            self.motion(event, true);
++
+             // The "momentum phase," if any, has higher priority than touch phase (the two should
+             // be mutually exclusive anyhow, which is why the API is rather incoherent). If no momentum
+             // phase is recorded (or rather, the started/ended cases of the momentum phase) then we
+@@ -693,33 +738,39 @@
+             self.update_modifiers(event, false);
+ 
+             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
+-            self.queue_event(WindowEvent::MouseWheel {
++            self.queue_gesture_event(WindowEvent::MouseWheel {
+                 device_id: DEVICE_ID,
+                 delta,
+                 phase,
+             });
++            self.finish_scroll();
+         }
+ 
+         #[method(magnifyWithEvent:)]
+         fn magnify_with_event(&self, event: &NSEvent) {
+             trace_scope!("magnifyWithEvent:");
+ 
+-            self.mouse_motion(event);
+-
+             #[allow(non_upper_case_globals)]
+             let phase = match unsafe { event.phase() } {
+                 NSEventPhase::Began => TouchPhase::Started,
+                 NSEventPhase::Changed => TouchPhase::Moved,
+                 NSEventPhase::Cancelled => TouchPhase::Cancelled,
+                 NSEventPhase::Ended => TouchPhase::Ended,
+-                _ => return,
++                _ => { self.mouse_motion(event); return; },
+             };
+ 
+-            self.queue_event(WindowEvent::PinchGesture {
 +            let magnification = unsafe { event.magnification() };
-             self.queue_event(WindowEvent::PinchGesture {
++            self.begin_scroll(event, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)), Some(magnification));
++            self.motion(event, true);
++            self.queue_gesture_event(WindowEvent::PinchGesture {
                  device_id: DEVICE_ID,
 -                delta: unsafe { event.magnification() },
 +                delta: magnification,
@@ -393,10 +978,11 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
 +            // iced has no pinch event and drops this one, so prev also sends
 +            // the pinch as the Command-scroll it zooms with.
 +            self.queue_pinch_as_command_scroll(magnification);
++            self.finish_scroll();
          }
  
          #[method(smartMagnifyWithEvent:)]
-@@ -764,6 +793,14 @@
+@@ -764,6 +815,14 @@
                  pressure: unsafe { event.pressure() },
                  stage: unsafe { event.stage() } as i64,
              });
@@ -411,7 +997,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
          }
  
          // Allows us to receive Ctrl-Tab and Ctrl-Esc.
-@@ -784,6 +821,50 @@
+@@ -784,6 +843,50 @@
  );
  
  impl WinitView {
@@ -462,7 +1048,34 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
      pub(super) fn new(
          app_delegate: &ApplicationDelegate,
          window: &WinitWindow,
-@@ -859,6 +940,10 @@
+@@ -793,6 +896,11 @@
+         let mtm = MainThreadMarker::from(window);
+         let this = mtm.alloc().set_ivars(ViewState {
+             app_delegate: app_delegate.retain(),
++            pacing_enabled: Default::default(),
++            link: Default::default(),
++            expiry: Default::default(),
++            captured: Default::default(),
++            pending: Default::default(),
+             cursor_state: Default::default(),
+             ime_position: Default::default(),
+             ime_size: Default::default(),
+@@ -835,6 +943,14 @@
+         self.ivars()._ns_window.load().expect("view to have a window")
+     }
+ 
++    fn queue_gesture_event(&self, event: WindowEvent) {
++        if let Some(sample) = self.ivars().captured.borrow_mut().as_mut() {
++            sample.events.push(event);
++            return;
++        }
++        self.queue_event(event);
++    }
++
+     fn queue_event(&self, event: WindowEvent) {
+         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
+     }
+@@ -859,6 +975,10 @@
          self.ivars().cursor_state.borrow().cursor.clone()
      }
  
@@ -473,13 +1086,10 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
      pub(super) fn set_cursor_icon(&self, icon: Retained<NSCursor>) {
          let mut cursor_state = self.ivars().cursor_state.borrow_mut();
          cursor_state.cursor = icon;
-@@ -907,6 +992,42 @@
-         if !self.ivars().modifiers.get().state().is_empty() {
-             self.ivars().modifiers.set(Modifiers::default());
-             self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
-+        }
-+    }
-+
+@@ -910,6 +1030,42 @@
+         }
+     }
+ 
 +    /// Sends a trackpad pinch as a Command-scroll, which prev zooms with
 +    /// about the pointer, as Preview does a pinch; only while prev says the
 +    /// pointer is over something a pinch zooms (`platform::pinch`), so
@@ -504,22 +1114,86 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/view.rs b/src/platf
 +        let changed = held.state() != ModifiersState::SUPER;
 +        if changed {
 +            let command = Modifiers::from(ModifiersState::SUPER);
-+            self.queue_event(WindowEvent::ModifiersChanged(command));
++            self.queue_gesture_event(WindowEvent::ModifiersChanged(command));
 +        }
-+        self.queue_event(WindowEvent::MouseWheel {
++        self.queue_gesture_event(WindowEvent::MouseWheel {
 +            device_id: DEVICE_ID,
 +            delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, pixels)),
 +            phase: TouchPhase::Moved,
 +        });
 +        if changed {
-+            self.queue_event(WindowEvent::ModifiersChanged(held));
-         }
++            self.queue_gesture_event(WindowEvent::ModifiersChanged(held));
++        }
++    }
++
+     pub(super) fn set_option_as_alt(&self, value: OptionAsAlt) {
+         self.ivars().option_as_alt.set(value)
+     }
+@@ -1059,6 +1215,10 @@
      }
  
-diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs b/src/platform_impl/macos/window_delegate.rs
---- a/src/platform_impl/macos/window_delegate.rs	2006-07-23 19:21:28
-+++ b/src/platform_impl/macos/window_delegate.rs	2026-12-01 23:10:42
-@@ -367,15 +367,19 @@
+     fn mouse_motion(&self, event: &NSEvent) {
++        self.motion(event, false);
++    }
++
++    fn motion(&self, event: &NSEvent, gesture_anchor: bool) {
+         let window_point = unsafe { event.locationInWindow() };
+         let view_point = self.convertPoint_fromView(window_point, None);
+         let frame = self.frame();
+@@ -1079,10 +1239,11 @@
+ 
+         self.update_modifiers(event, false);
+ 
+-        self.queue_event(WindowEvent::CursorMoved {
++        let moved = WindowEvent::CursorMoved {
+             device_id: DEVICE_ID,
+             position: view_point.to_physical(self.scale_factor()),
+-        });
++        };
++        if gesture_anchor { self.queue_gesture_event(moved); } else { self.queue_event(moved); }
+     }
+ }
+ 
+diff -ruN a/src/platform_impl/macos/window_delegate.rs b/src/platform_impl/macos/window_delegate.rs
+--- a/src/platform_impl/macos/window_delegate.rs	2026-12-03 23:17:21
++++ b/src/platform_impl/macos/window_delegate.rs	2026-12-03 23:17:21
+@@ -151,6 +151,7 @@
+         #[method(windowWillClose:)]
+         fn window_will_close(&self, _: Option<&AnyObject>) {
+             trace_scope!("windowWillClose:");
++            self.view().stop_display_link();
+             // `setDelegate:` retains the previous value and then autoreleases it
+             autoreleasepool(|_| {
+                 // Since El Capitan, we need to be careful that delegate methods can't
+@@ -215,6 +216,7 @@
+         #[method(windowDidResignKey:)]
+         fn window_did_resign_key(&self, _: Option<&AnyObject>) {
+             trace_scope!("windowDidResignKey:");
++            self.view().stop_display_link();
+             // It happens rather often, e.g. when the user is Cmd+Tabbing, that the
+             // NSWindowDelegate will receive a didResignKey event despite no event
+             // being received when the modifiers are released.  This is because
+@@ -349,12 +351,19 @@
+         fn window_did_change_occlusion_state(&self, _: Option<&AnyObject>) {
+             trace_scope!("windowDidChangeOcclusionState:");
+             let visible = self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
++            if !visible { self.view().stop_display_link(); }
+             self.queue_event(WindowEvent::Occluded(!visible));
+         }
+ 
++        #[method(windowDidMiniaturize:)]
++        fn window_did_miniaturize(&self, _: Option<&AnyObject>) {
++            self.view().stop_display_link();
++        }
++
+         #[method(windowDidChangeScreen:)]
+         fn window_did_change_screen(&self, _: Option<&AnyObject>) {
+             trace_scope!("windowDidChangeScreen:");
++            self.view().update_display_rate();
+             let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
+             if is_simple_fullscreen {
+                 if let Some(screen) = self.window().screen() {
+@@ -367,15 +376,19 @@
      unsafe impl NSDraggingDestination for WindowDelegate {
          /// Invoked when the dragged image enters destination bounds or frame
          #[method(draggingEntered:)]
@@ -541,7 +1215,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
              };
              let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
  
-@@ -384,9 +388,18 @@
+@@ -384,9 +397,18 @@
                  self.queue_event(WindowEvent::HoveredFile(path));
              });
  
@@ -561,7 +1235,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
          /// Invoked when the image is released
          #[method(prepareForDragOperation:)]
          fn prepare_for_drag_operation(&self, _sender: &NSObject) -> bool {
-@@ -399,6 +412,10 @@
+@@ -399,6 +421,10 @@
          fn perform_drag_operation(&self, sender: &NSObject) -> bool {
              trace_scope!("performDragOperation:");
  
@@ -572,7 +1246,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
              use std::path::PathBuf;
  
              let pb: Retained<NSPasteboard> = unsafe { msg_send_id![sender, draggingPasteboard] };
-@@ -424,8 +441,11 @@
+@@ -424,8 +450,11 @@
  
          /// Invoked when the dragging operation is cancelled
          #[method(draggingExited:)]
@@ -585,7 +1259,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
              self.queue_event(WindowEvent::HoveredFileCancelled);
          }
      }
-@@ -436,7 +456,7 @@
+@@ -436,7 +465,7 @@
          fn observe_value(
              &self,
              key_path: Option<&NSString>,
@@ -594,7 +1268,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
              change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
              _context: *mut c_void,
          ) {
-@@ -458,10 +478,19 @@
+@@ -458,10 +487,19 @@
  
                  trace!(old = %unsafe { old.name() }, new = %unsafe { new.name() }, "effectiveAppearance changed");
  
@@ -615,7 +1289,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
                      return;
                  }
  
-@@ -486,6 +515,8 @@
+@@ -486,6 +524,8 @@
      fn drop(&mut self) {
          unsafe {
              self.window().removeObserver_forKeyPath(self, ns_string!("effectiveAppearance"));
@@ -624,7 +1298,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
          }
      }
  }
-@@ -673,6 +704,18 @@
+@@ -673,6 +713,19 @@
  }
  
  impl WindowDelegate {
@@ -635,6 +1309,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
 +        phase: crate::platform::drag_drop::Phase,
 +        sender: Option<&NSObject>,
 +    ) -> Option<usize> {
++        super::view::flush_document_scroll();
 +        let window = (self.window() as *const WinitWindow).cast();
 +        let info = sender.map_or(std::ptr::null(), |sender| (sender as *const NSObject).cast());
 +        crate::platform::drag_drop::call(phase, window, info)
@@ -643,7 +1318,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
      pub(super) fn new(
          app_delegate: &ApplicationDelegate,
          attrs: WindowAttributes,
-@@ -756,6 +799,15 @@
+@@ -756,6 +809,15 @@
                  NSKeyValueObservingOptions::NSKeyValueObservingOptionNew
                      | NSKeyValueObservingOptions::NSKeyValueObservingOptionOld,
                  ptr::null_mut(),
@@ -659,7 +1334,7 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
              )
          };
  
-@@ -1115,8 +1167,19 @@
+@@ -1115,8 +1177,19 @@
              return;
          }
  
@@ -680,9 +1355,26 @@ diff -ruN '--exclude=hand_cursors' a/src/platform_impl/macos/window_delegate.rs 
      }
  
      #[inline]
-diff -ruN '--exclude=hand_cursors' a/src/window.rs b/src/window.rs
---- a/src/window.rs	2006-07-23 19:21:28
-+++ b/src/window.rs	2026-12-02 16:31:17
+@@ -1725,6 +1798,16 @@
+ }
+ 
+ impl WindowExtMacOS for WindowDelegate {
++    fn set_document_pacing(&self, enabled: bool) {
++        self.view().set_document_pacing(enabled);
++    }
++    fn animate_document(&self) {
++        self.view().arm_display_link();
++    }
++    fn document_link_running(&self) -> bool {
++        self.view().link_running()
++    }
++
+     #[inline]
+     fn simple_fullscreen(&self) -> bool {
+         self.ivars().is_simple_fullscreen.get()
+diff -ruN a/src/window.rs b/src/window.rs
+--- a/src/window.rs	2026-12-03 23:17:21
++++ b/src/window.rs	2026-12-03 23:17:21
 @@ -1412,6 +1412,44 @@
      }
  }

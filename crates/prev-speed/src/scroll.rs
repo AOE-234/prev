@@ -26,7 +26,7 @@ use prev::pdf::layout::{self, Area};
 use prev::pdf::viewer::{PdfMessage, PdfViewer};
 use prev::pdf::window::{Message, PdfWindow};
 
-/// A full-screen reference window in points at 2×.
+/// A full-screen window on the Apple M5 Pro Mac reference display, in points, at 2×.
 const WINDOW: (f32, f32) = (1728.0, 1117.0);
 const DEVICE_SCALE: f32 = 2.0;
 const FRAME: Duration = Duration::from_micros(8_333);
@@ -254,7 +254,12 @@ fn ms(duration: Duration) -> f64 {
 }
 
 /// Runs `steps` of scrolling, a frame each 8.3 ms in real time.
+#[cfg(target_os = "macos")]
+mod pacing;
+
 fn scroll(window: &mut Window, steps: &[f32], cursor: mouse::Cursor) -> Frames {
+    #[cfg(target_os = "macos")]
+    let mut replay = pacing::Replay::from_env();
     let mut frames = Frames::default();
     let mut previous: HashSet<Id> = HashSet::new();
     let mut run = 0;
@@ -280,7 +285,12 @@ fn scroll(window: &mut Window, steps: &[f32], cursor: mouse::Cursor) -> Frames {
             let event = Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -dy },
             });
-            let messages = window.events(&[event], cursor);
+            let events = std::slice::from_ref(&event);
+            #[cfg(target_os = "macos")]
+            let inputs = replay.as_mut().map(|input| input.events(dy, cursor));
+            #[cfg(target_os = "macos")]
+            let events = inputs.as_deref().unwrap_or(events);
+            let messages = window.events(events, cursor);
             events_time += begun.elapsed();
             if !messages.is_empty() {
                 let begun = Instant::now();
@@ -386,6 +396,10 @@ fn open(path: &Path, cursor: mouse::Cursor) -> Window {
         Some("tiny-skia"),
     ))
     .expect("a CPU renderer");
+    open_with_renderer(path, cursor, renderer)
+}
+
+fn open_with_renderer(path: &Path, cursor: mouse::Cursor, renderer: iced::Renderer) -> Window {
     let (window, task) = PdfWindow::open(path.to_owned());
     let mut window = Window {
         window,
@@ -443,3 +457,6 @@ pub fn run(dir: &Path, only: Option<&str>) {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub mod memory;

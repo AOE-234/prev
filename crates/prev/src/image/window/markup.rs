@@ -87,6 +87,10 @@ impl ImageWindow {
         if self.items[index].markup_starting {
             return Task::none();
         }
+        // Not before prev's own decode of the photo is in.
+        if !self.decoded() {
+            return Task::none();
+        }
         if let Some(markup) = self.items[index].markup.as_mut() {
             let task = markup
                 .window
@@ -143,6 +147,10 @@ impl ImageWindow {
     /// into it once it is open.
     pub(super) fn paste_into_new_markup(&mut self) -> Task<Message> {
         let index = self.current;
+        // Not before prev's own decode of the photo is in.
+        if !self.decoded() {
+            return Task::none();
+        }
         if self.items[index].markup_starting {
             self.items[index].on_open = Some(OnOpen::Paste);
             return Task::none();

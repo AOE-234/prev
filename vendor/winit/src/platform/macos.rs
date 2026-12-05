@@ -91,8 +91,27 @@ use crate::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
 use crate::window::{Window, WindowAttributes};
 
-/// Additional methods on [`Window`] that are specific to MacOS.
+/// Flush prior gestures synchronously before a native menu forwards a command.
+pub fn flush_document_scroll() {
+    crate::platform_impl::flush_document_scroll();
+}
+
+/// Take pending input at dispatch of an out-of-band command on the main thread.
+pub fn take_document_scroll(
+) -> Option<(crate::window::WindowId, Vec<crate::event::MacScrollSample>)> {
+    crate::platform_impl::take_document_scroll()
+}
+
+pub mod pacing;
+
+/// Additional window operations on macOS.
 pub trait WindowExtMacOS {
+    /// Enable display-paced wheel and pinch handling for this document.
+    fn set_document_pacing(&self, enabled: bool);
+    /// Keep presenting during a widget animation and for its one-second tail.
+    fn animate_document(&self);
+    /// Whether the window currently has a running display link.
+    fn document_link_running(&self) -> bool;
     /// Returns whether or not the window is in simple fullscreen mode.
     fn simple_fullscreen(&self) -> bool;
 
@@ -173,6 +192,18 @@ pub trait WindowExtMacOS {
 }
 
 impl WindowExtMacOS for Window {
+    fn set_document_pacing(&self, enabled: bool) {
+        self.window
+            .maybe_wait_on_main(|w| w.set_document_pacing(enabled));
+    }
+    fn animate_document(&self) {
+        self.window.maybe_wait_on_main(|w| w.animate_document());
+    }
+    fn document_link_running(&self) -> bool {
+        self.window
+            .maybe_wait_on_main(|w| w.document_link_running())
+    }
+
     #[inline]
     fn simple_fullscreen(&self) -> bool {
         self.window.maybe_wait_on_main(|w| w.simple_fullscreen())

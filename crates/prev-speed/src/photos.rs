@@ -442,3 +442,87 @@ pub fn time(folders: &Path, rounds: usize) {
         println!("{line}");
     }
 }
+
+/// This process's physical footprint in MiB, as the Mac's `footprint`
+/// tool reports it. Freed large blocks the allocator keeps for reuse are
+/// still counted, so one reading shows the high-water mark; memory kept
+/// for good shows as growth from one open to the next.
+fn resident_mib() -> f64 {
+    let out = std::process::Command::new("footprint")
+        .arg(std::process::id().to_string())
+        .output()
+        .expect("footprint");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|line| line.contains("Footprint:"))
+        .unwrap_or_default();
+    let mut words = line.split_whitespace().skip_while(|word| !word.ends_with("Footprint:")).skip(1);
+    let number: f64 = words.next().and_then(|word| word.parse().ok()).unwrap_or(0.0);
+    match words.next() {
+        Some("GB") => number * 1024.0,
+        Some("KB") => number / 1024.0,
+        _ => number,
+    }
+}
+
+/// Whether a photo's file contents are let go once both decoders have
+/// finished: a small photo padded to 96 MiB of noise, so that its encoded
+/// bytes outweigh everything else, is opened and closed ten times. Kept
+/// bytes would add 96 MiB (192 with ImageIO's copy) at every open.
+pub fn release(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("folder");
+    println!("at start: {:.0} MiB", resident_mib());
+    let path = dir.join("padded-96mib.jpg");
+    let mut bytes = Vec::new();
+    image::RgbImage::from_fn(1200, 800, |x, y| image::Rgb([(x / 5) as u8, (y / 4) as u8, 90]))
+        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+        .expect("jpeg");
+    // Padding that does not compress, as the Mac compresses idle memory.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    while bytes.len() < 96 * 1024 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).expect("write");
+    println!("padded photo made, held: {:.0} MiB", resident_mib());
+    drop(bytes);
+    let start = resident_mib();
+    // Each step alone, its memory let go before the next.
+    let read = std::fs::read(&path).expect("read");
+    let held = resident_mib();
+    drop(read);
+    println!("file read alone: {start:.0} → {held:.0} MiB while held, {:.0} MiB after", resident_mib());
+    #[cfg(target_os = "macos")]
+    {
+        for _ in 0..3 {
+            let read = std::fs::read(&path).expect("read");
+            let copy = prev_image::apple::copy(&std::sync::Arc::new(read), |(w, h)| w.max(h));
+            assert!(copy.is_some());
+            drop(copy);
+            println!("Apple copy, all dropped: {:.0} MiB", resident_mib());
+        }
+    }
+    let read = std::fs::read(&path).expect("read");
+    let decoded = prev_image::decode::decode(&read, ImageFormat::Jpeg).expect("decode");
+    drop(decoded);
+    drop(read);
+    println!("prev's decode, all dropped: {:.0} MiB", resident_mib());
+    let before = resident_mib();
+    for round in 1..=30 {
+        let mut driver = Driver::open(vec![(path.clone(), source(&path))]);
+        driver.settle();
+        // Both decoders' threads have ended once the last message is in.
+        std::thread::sleep(Duration::from_millis(300));
+        let showing = resident_mib();
+        let kinds: Vec<&str> = driver.seen.iter().map(|entry| entry.0).collect();
+        drop(driver);
+        let closed = resident_mib();
+        println!(
+            "round {round}: before {before:.0} MiB, photo showing {showing:.0} MiB (+{:.0}), window closed {closed:.0} MiB; arrived: {kinds:?}",
+            showing - before
+        );
+    }
+}

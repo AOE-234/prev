@@ -13,6 +13,7 @@ use prev_pdf::annotation::Kind;
 use prev_pdf::engine::{ExportOptions, PageDisplay, Reduce};
 use prev_pdf::worker::flatten;
 
+#[cfg(not(target_os = "macos"))]
 use super::markup_ui::Menu;
 use super::{Message, PdfWindow, State, THUMBNAIL_SPACING, thumbnail_height};
 use crate::dialog;
@@ -438,7 +439,21 @@ impl PdfWindow {
 
     // The Pages menu.
 
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn pages_menu<'a>(&'a self, viewer: &'a PdfViewer) -> Element<'a, Message> {
+        let items = self.page_entries(viewer);
+        let menu = dropdown::icon_menu(Icon::Stacks, items);
+        menu.size(button::Size::Small)
+            .tip(crate::fl!("pages-menu"))
+            .open(self.menu == Some(Menu::Pages), |open| {
+                Message::Menu(open.then_some(Menu::Pages))
+            })
+            .into()
+    }
+
+    /// The Pages menu's commands, shared by the toolbar's drop-down and the
+    /// reading bar's Page tools row so both send the same page actions.
+    pub(super) fn page_entries(&self, viewer: &PdfViewer) -> Vec<dropdown::Entry<Message>> {
         let count = viewer.target_pages().len();
         let item = |glyph: Icon, label: String, action: PageAction| {
             Entry::item(label, Message::PageAction(action)).icon(glyph)
@@ -488,13 +503,7 @@ impl PdfWindow {
                 PageAction::Redact,
             ));
         }
-        dropdown::icon_menu(Icon::Stacks, items)
-            .size(button::Size::Small)
-            .tip(crate::fl!("pages-menu"))
-            .open(self.menu == Some(Menu::Pages), |open| {
-                Message::Menu(open.then_some(Menu::Pages))
-            })
-            .into()
+        items
     }
 
     /// Redaction marks waiting to be applied, from the notes list, which

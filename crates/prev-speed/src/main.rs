@@ -19,7 +19,7 @@
 //! prev-speed save DIR OUT             the same edits, saves and exports, written to OUT
 //! ```
 //!
-//! The reference screen is 3456 × 2234 pixels at 2× (1728 × 1117
+//! The reference display is 3456 × 2234 pixels at 2× (1728 × 1117
 //! points), a full-screen window whose page area is about 1728 × 1070.
 
 mod fixtures;
@@ -66,6 +66,7 @@ fn main() {
             photos::save(&dir().join("photos"), &dir(), &PathBuf::from(args.get(2).expect("an output folder")))
         }
         Some("photo-time") => photos::time(&dir().join("folders"), rounds(2, 3)),
+        Some("photo-release") => photos::release(&dir().join("release")),
         // Apple's photo engine exists only on the Mac.
         #[cfg(target_os = "macos")]
         Some("imageio") => {
@@ -76,7 +77,7 @@ fn main() {
                     for _ in 0..5 {
                         let started = Instant::now();
                         let bytes = std::fs::read(&path).unwrap();
-                        let copy = prev_image::apple::copy(&bytes, |(w, h)| w.max(h) / if name == "48mp" { 2 } else { 1 });
+                        let copy = prev_image::apple::copy(&std::sync::Arc::new(bytes), |(w, h)| w.max(h) / if name == "48mp" { 2 } else { 1 });
                         assert!(copy.is_some());
                         times.push(ms(started.elapsed()));
                     }
@@ -84,10 +85,31 @@ fn main() {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        Some("metal-memory") => scroll::memory::run(&dir(), rounds(2, 384), rounds(3, 8)),
         Some("tiles") => tiles(&dir(), rounds(2, 7)),
         Some("text") => text_order(&dir(), rounds(2, 9)),
         Some("reading") => reading(&dir(), rounds(2, 9)),
         Some("paging") => paging(&dir()),
+        Some("first-tile") => {
+            // How long a page's first and later tiles take to draw alone, on
+            // one thread: what tells a typed page from a scan.
+            for file in ["packet-300.pdf", "scans-20.pdf"] {
+                let (handle, _) = open(&dir().join(file));
+                let (mut first, mut later) = (Vec::new(), Vec::new());
+                for page in 0..20 {
+                    let display = flatten(block_on(handle.display(page))).unwrap();
+                    for (index, y) in [0, 512, 1024].into_iter().enumerate() {
+                        let area = prev_pdf::geometry::PixelRect { x: 0, y, width: 512, height: 512 };
+                        let started = Instant::now();
+                        let _ = display.render(2.0, area);
+                        let took = ms(started.elapsed());
+                        if index == 0 { first.push(took) } else { later.push(took) }
+                    }
+                }
+                println!("{file}: first tile {}; later tiles {}", summary(&first), summary(&later));
+            }
+        }
         Some("pages") => {
             for file in ["packet-300.pdf", "scans-20.pdf"] {
                 let (handle, _) = open(&dir().join(file));

@@ -76,6 +76,8 @@ pub struct Settings {
     /// The id of the model the panel uses, of those in the file the
     /// apps share.
     pub assistant_model: Option<String>,
+    /// Mac application activated by the reading bar.
+    pub reading_assistant_app: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -104,6 +106,7 @@ impl Default for Settings {
             ask_before: AskBefore::default(),
             assistant_models: Vec::new(),
             assistant_model: None,
+            reading_assistant_app: None,
         }
     }
 }

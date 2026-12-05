@@ -97,3 +97,8 @@ licenses: Roboto Flex under the SIL Open Font License 1.1
 (`assets/fonts/OFL.txt`), Material Symbols under Apache 2.0
 (`assets/fonts/LICENSE-MaterialSymbols.txt`). The vendored iced crates are
 MIT (`vendor/*/LICENSE`).
+
+## Vendored in prev
+
+The bundled copy uses a warm theme and local iced patches. Its upstream
+scramble-ui base is `710393266c16d17f3af468f2f3cd27f5d7c97d9c`.

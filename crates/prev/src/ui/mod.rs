@@ -65,8 +65,20 @@ pub fn title_strip<'a, Message: Clone + 'a>(
     keep: Option<u64>,
     body: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let height = height.max(0.0);
+    window_title_strip(height, false, double_click, keep, body)
+}
+
+/// Keep the same full-screen transition semantics when a PDF draws its
+/// own title row. The native strip then occupies zero additional points.
+pub fn window_title_strip<'a, Message: Clone + 'a>(
+    height: f32,
+    integrated: bool,
+    double_click: Message,
+    keep: Option<u64>,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
     let shown = height > 0.0;
+    let height = if integrated { 0.0 } else { height.max(0.0) };
     let strip = iced::widget::mouse_area(
         iced::widget::container(iced::widget::space())
             .width(iced::Fill)
@@ -604,3 +616,5 @@ mod tests {
         });
     }
 }
+
+pub mod reading;

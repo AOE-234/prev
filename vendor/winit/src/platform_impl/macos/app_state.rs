@@ -68,6 +68,11 @@ declare_class!(
             self.did_finish_launching(notification)
         }
 
+        #[method(applicationDidResignActive:)]
+        fn app_did_resign_active(&self, _: &NSNotification) {
+            super::view::stop_document_scroll();
+        }
+
         #[method(applicationWillTerminate:)]
         fn app_will_terminate(&self, notification: &NSNotification) {
             self.will_terminate(notification)
@@ -279,11 +284,26 @@ impl ApplicationDelegate {
         self.ivars().control_flow.get()
     }
 
+    pub(super) fn can_deliver_tick(&self) -> bool {
+        self.ivars().event_handler.ready()
+            && !self.ivars().event_handler.in_use()
+            && self.is_running()
+    }
+
     pub fn maybe_queue_window_event(&self, window_id: WindowId, event: WindowEvent) {
+        if !matches!(
+            event,
+            WindowEvent::MacScrollBatch { .. }
+                | WindowEvent::MacScrollReceived { .. }
+                | WindowEvent::RedrawRequested
+        ) {
+            super::view::flush_document_scroll();
+        }
         self.maybe_queue_event(Event::WindowEvent { window_id: RootWindowId(window_id), event });
     }
 
     pub fn handle_window_event(&self, window_id: WindowId, event: WindowEvent) {
+        super::view::flush_document_scroll();
         self.handle_event(Event::WindowEvent { window_id: RootWindowId(window_id), event });
     }
 

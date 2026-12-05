@@ -281,3 +281,22 @@ driver mappings.
 | A package needs something a clean system lacks, as 2.2.2's Windows files needed the Visual C++ runtime | Every package installed and started on a clean system before a release is drafted (`install-test.yml`); `check-dlls.py` checks every DLL the Windows files load |
 | Gatekeeper blocks the macOS app until it is notarized | Signed with Scramble Tools' Developer ID and notarized by the release workflow |
 | Draft translations read awkwardly | Marked as first drafts in the README; corrections welcome |
+
+## Why PDF edits need special handling
+
+MuPDF builds each incremental update against the bytes it originally opened.
+Reopening after an atomic save makes the next edit refer to the installed
+file. The worker tests follow the cross-reference chain through successive
+saves. [Save regression tests](../crates/prev-pdf/tests/worker.rs)
+
+Redaction has a different requirement. A recipient can recover old objects
+retained by an incremental update, even when the page looks redacted. A full
+rewrite drops unused objects. The engine tests inspect the saved document
+after removing text, drawings and image content.
+[Redaction tests](../crates/prev-pdf/tests/mupdf_capabilities.rs)
+
+Annotation and page edits share one undo history because moving or deleting a
+page changes the target of earlier edits. Rendering and edit replies can also
+arrive after a page changes. Those cases need distinct document, page and
+revision identities. [Edit-history tests](../crates/prev/src/pdf/viewer/edit_history_tests.rs)
+

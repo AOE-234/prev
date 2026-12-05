@@ -507,6 +507,8 @@ features = [
     "NSPathUtilities",
     "NSProcessInfo",
     "NSRunLoop",
+    "NSTimer",
+    "NSDate",
     "NSString",
     "NSThread",
     "NSURL",
@@ -552,3 +554,8 @@ features = [
     "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-quartz-core]
+version = "0.2.2"
+default-features = false
+features = ["std", "CADisplayLink", "CAFrameRateRange"]

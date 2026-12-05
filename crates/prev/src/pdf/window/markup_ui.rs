@@ -2,6 +2,8 @@
 //! the notes sidebar, and the signature library and its dialog.
 
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+mod marking_row;
 
 use crate::ui::dir::{column, row};
 use crate::{column, row};
@@ -586,6 +588,12 @@ impl PdfWindow {
     }
 
     pub(super) fn markup_toolbar<'a>(&'a self, viewer: &'a PdfViewer) -> Element<'a, Message> {
+        #[cfg(target_os = "macos")]
+        if !self.image_mode {
+            return container(iced::widget::responsive(move |size| self.markup_bar_at(viewer,size.width)))
+                .width(Fill).height(40).align_y(Center).style(|t|
+                    container::Style::default().background(ui::reading::tone(t,0xf2ebe2,0x2a2521))).into();
+        }
         component::secondary_toolbar(
             iced::widget::responsive(move |size| self.markup_bar_at(viewer, size.width)),
             MARKUP_BAR_HEIGHT,
@@ -780,6 +788,12 @@ impl PdfWindow {
         );
 
         let signatures = self.signature_menu();
+        #[cfg(target_os = "macos")]
+        if !self.image_mode {
+            return self.reading_marking_row(viewer,width,marking_row::Menus {
+                shapes,highlight,signatures,line:line_style,stroke:border_colors,fill:fill_colors,text:text_menu
+            });
+        }
         // The menus above read in the interface's direction; the bar does
         // not mirror.
         let _fixed = crate::ui::dir::fixed();
@@ -1236,9 +1250,7 @@ impl PdfWindow {
                 crate::fl!("markup-notes-empty-hint"),
             );
         }
-        component::scroll(column(entries).spacing(4).padding(12).width(Fill))
-            .height(Fill)
-            .into()
+        self.sidebar_scroll(component::scroll(column(entries).spacing(4).padding(12).width(Fill)).height(Fill))
     }
 
     pub(super) fn signature_dialog_view<'a>(

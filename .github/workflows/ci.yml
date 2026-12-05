@@ -24,6 +24,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - run: scripts/check-manifests.py
+      - name: Check website translation catalogs
+        run: |
+          python3 scripts/site-i18n.py extract
+          git diff --exit-code -- site/i18n/en.json
+          python3 scripts/site-i18n.py check
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

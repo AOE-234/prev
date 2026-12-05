@@ -27,7 +27,13 @@ mod drag_ui;
 #[cfg(target_os = "macos")]
 mod first_draw;
 mod markup_ui;
+#[cfg(target_os = "macos")]
+mod page_editor;
 mod pages_ui;
+#[cfg(target_os = "macos")]
+mod reading_bar;
+#[cfg(target_os = "macos")]
+mod reading_scroll;
 #[cfg(all(test, target_os = "macos"))]
 mod place_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -114,11 +120,15 @@ pub const MIN_WINDOW: iced::Size = iced::Size::new(420.0, 320.0);
 
 /// The search field in the toolbar, and how much wider it grows when
 /// there is room.
+#[cfg(not(target_os = "macos"))]
 const SEARCH_WIDTH: f32 = 200.0;
+#[cfg(not(target_os = "macos"))]
 const SEARCH_GROWTH: f32 = 160.0;
 /// When the search field moves into "More", among the toolbar's slots.
+#[cfg(not(target_os = "macos"))]
 const SEARCH_SLOT_ORDER: u8 = 4;
 /// Back and Forward move together after the other optional tools.
+#[cfg(not(target_os = "macos"))]
 const NAVIGATION_SLOT_ORDER: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +168,16 @@ pub enum Message {
         x: f32,
         y: f32,
     },
+    #[cfg(target_os = "macos")]
+    ShowShareMenu,
+    #[cfg(target_os = "macos")]
+    OpenReadingAssistant,
+    #[cfg(target_os = "macos")]
+    ReadingBarPressed,
+    #[cfg(target_os = "macos")]
+    ReadingShortcut(Action),
+    #[cfg(target_os = "macos")]
+    ChooseReadingHand,
     ShowSidebar(Option<Sidebar>),
     ThumbnailsScrolled(Viewport),
     PageInputChanged(String),
@@ -279,6 +299,7 @@ pub enum UnsavedChoice {
 }
 
 impl ModeChoice {
+    #[cfg(not(target_os = "macos"))]
     fn label(self) -> String {
         match self.0 {
             ViewMode::Continuous => crate::fl!("pdf-view-continuous"),
@@ -287,6 +308,7 @@ impl ModeChoice {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn icon(self) -> Icon {
         match self.0 {
             ViewMode::Continuous => Icon::ViewDay,
@@ -597,6 +619,12 @@ impl PdfWindow {
     /// Shows the full screen button as the window is.
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
+        #[cfg(target_os = "macos")]
+        if !fullscreen && let Some(viewer) = self.viewer() {
+            viewer
+                .reading_pointer
+                .set(super::viewer::ReadingPointer::Hidden);
+        }
     }
 
     pub fn inspector_shown(&self) -> bool {
@@ -727,6 +755,7 @@ impl PdfWindow {
 
     /// Whether floating toolbars show: while the pointer is over the
     /// window, or something opened from them is still open.
+    #[cfg(not(target_os = "macos"))]
     fn bars_shown(&self) -> bool {
         self.pointer_inside
             || self.menu.is_some()
@@ -1147,7 +1176,7 @@ impl PdfWindow {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             #[cfg(target_os = "macos")]
-            Message::ContextMenu { .. } => Task::none(), // The app supplies the native view.
+            Message::ContextMenu { .. } | Message::ShowShareMenu | Message::OpenReadingAssistant | Message::ReadingBarPressed => Task::none(), // The app supplies the native view.
             Message::Opened(Ok(Opened::Ready(info))) => self.ready(info),
             Message::Opened(Ok(Opened::NeedsPassword)) => {
                 if let State::Opening(handle) = &self.state {
@@ -1196,6 +1225,32 @@ impl PdfWindow {
                 Task::none()
             }
             Message::Viewer(message) => self.viewer_update(message),
+            #[cfg(target_os = "macos")]
+            Message::ChooseReadingHand => {
+                let Some(viewer) = self.viewer() else {
+                    return Task::none();
+                };
+                if !self.fullscreen
+                    || viewer.reading_pointer.get() == super::viewer::ReadingPointer::Hidden
+                {
+                    return Task::none();
+                }
+                let task = if viewer.edit.tool != super::markup::Tool::Select {
+                    self.update(Message::Edit(EditMessage::SetTool(
+                        super::markup::Tool::Select,
+                    )))
+                } else {
+                    Task::none()
+                };
+                if let Some(viewer) = self.viewer() {
+                    viewer
+                        .reading_pointer
+                        .set(super::viewer::ReadingPointer::Hand);
+                }
+                task
+            }
+            #[cfg(target_os = "macos")]
+            Message::ReadingShortcut(action) => self.shortcut(action).unwrap_or_else(Task::none),
             Message::ShowSidebar(sidebar) => {
                 self.sidebar = sidebar;
                 self.thumbnails_view = (0.0, self.thumbnails_view.1);
@@ -1559,10 +1614,12 @@ impl PdfWindow {
             Action::BookmarksSidebar => self.update(Message::ShowSidebar(Some(Sidebar::Bookmarks))),
             Action::NotesSidebar => self.update(Message::ShowSidebar(Some(Sidebar::Notes))),
             Action::ShowMarkup => self.update(Message::ToggleMarkupBar),
-            Action::Undo if viewer.edit.history.can_undo() && viewer.edit.text.is_none() => {
+            // The editor owns history while its grade or form value is still a draft.
+            Action::Undo | Action::Redo if viewer.edit.text.is_some() || viewer.edit.field.is_some() => Task::none(),
+            Action::Undo if viewer.edit.history.can_undo() => {
                 self.update(Message::Edit(EditMessage::Undo))
             }
-            Action::Redo if viewer.edit.history.can_redo() && viewer.edit.text.is_none() => {
+            Action::Redo if viewer.edit.history.can_redo() => {
                 self.update(Message::Edit(EditMessage::Redo))
             }
             Action::ToggleBookmark => {
@@ -1691,6 +1748,10 @@ impl PdfWindow {
                 ])
             }
             None => {
+                #[cfg(target_os = "macos")]
+                viewer
+                    .reading_pointer
+                    .set(super::viewer::ReadingPointer::Hidden);
                 self.slideshow = Some((viewer.mode, viewer.fit));
                 self.effects.push(Effect::EnterFullscreen);
                 Task::batch([
@@ -1820,6 +1881,14 @@ impl PdfWindow {
                         None => (space().into(), space().into()),
                     };
                 let markup = self.markup_bar.then(|| self.markup_toolbar(viewer));
+                #[cfg(target_os = "macos")]
+                let bars: Element<'_, Message> = iced::widget::column![self.toolbar(viewer),
+                    markup.unwrap_or_else(|| space().into()),
+                    container(iced::widget::row![sidebar, handle, self.canvas(viewer, None)])
+                        .height(Fill).width(Fill)
+                        .style(ui::reading::paper)].into();
+                #[cfg(not(target_os = "macos"))]
+                let bars = {
                 let (top, bottom) = (
                     component::floating_room(true),
                     component::floating_room(self.markup_bar),
@@ -1830,18 +1899,23 @@ impl PdfWindow {
                     component::between_bars(handle, top, bottom),
                     self.canvas(viewer, None)
                 ];
-                let bars = component::window_bars(
+                component::window_bars(
                     self.toolbar(viewer),
                     markup,
                     content.into(),
                     self.bars_shown(),
-                );
+                )
+                };
                 // The panels on the right run the window's whole height,
                 // and the bars end where they begin. Last, so opening one
                 // leaves the canvas where it is in the widget tree.
                 let mut window = iced::widget::row![bars].height(Fill);
                 if let Some(metadata) = &self.inspector {
-                    window = window.push(self.inspector_view(viewer, metadata.as_ref()));
+                    #[cfg(target_os = "macos")]
+                    let panel = ui::reading::beside_pdf_bar(self.fullscreen, || self.inspector_view(viewer, metadata.as_ref()));
+                    #[cfg(not(target_os = "macos"))]
+                    let panel = self.inspector_view(viewer, metadata.as_ref());
+                    window = window.push(panel);
                 }
                 if let Some(side) = side {
                     window = window.push(side);
@@ -1849,6 +1923,11 @@ impl PdfWindow {
                 window.into()
             }
         };
+        #[cfg(target_os = "macos")]
+        let body = if !self.fullscreen && !matches!(self.state, State::Ready(_)) {
+            let title = container(self.reading_title_surface()).width(Fill).height(self.reading_bar_height()).style(ui::reading::paper);
+            iced::widget::column![title, body].into()
+        } else { body };
         let body = container(body)
             .width(Fill)
             .height(Fill)
@@ -1948,11 +2027,27 @@ impl PdfWindow {
             .style(style::scrollbar)
             .width(Fill)
             .height(Fill);
+        #[cfg(target_os = "macos")]
+        let scroll = if backdrop.is_none() && !self.image_mode {
+            scroll.direction(Direction::Both {
+                vertical: scrollbar.width(3).scroller_width(3).margin(5),
+                horizontal: scrollbar,
+            }).style(|theme, status| {
+                let mut s = style::scrollbar(theme, status);
+                s.container = ui::reading::paper(theme);
+                reading_scroll::transparent(&mut s);
+                s
+            })
+        } else {scroll};
         // The one scroller whose place full screen may keep.
         let scroll = ui::renew::Carried::new(scroll);
         if backdrop.is_some() {
             return scroll.into();
         }
+        #[cfg(target_os = "macos")]
+        let scroll = if !self.image_mode {
+            reading_scroll::decorate(scroll, reading_scroll::Kind::Page)
+        } else { scroll.into() };
         let scroll = ui::probe::probe(scroll, &self.canvas_bounds);
         let editors = self.page_editors(viewer);
         #[cfg(target_os = "macos")]
@@ -1965,7 +2060,8 @@ impl PdfWindow {
             })
             .width(Fill)
             .height(Fill);
-            return iced::widget::stack![scroll, editor, gestures].into();
+            return iced::widget::stack![scroll, page_editor::hand_aware(editor, viewer), gestures]
+                .into();
         }
         let editors = editors.unwrap_or_else(|| space().into());
         iced::widget::stack![scroll, editors].into()
@@ -1973,12 +2069,14 @@ impl PdfWindow {
 
     /// The toolbar, with groups that do not fit the window's width in a
     /// "More" menu at its end.
+    #[cfg(not(target_os = "macos"))]
     fn toolbar<'a>(&'a self, viewer: &'a PdfViewer) -> Element<'a, Message> {
         component::toolbar(iced::widget::responsive(move |size| {
             self.toolbar_at(viewer, size.width)
         }))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn toolbar_at<'a>(&'a self, viewer: &'a PdfViewer, width: f32) -> Element<'a, Message> {
         let _fixed = ui::dir::fixed();
         let sidebar_toggle = component::toggle_tool(
@@ -2438,6 +2536,19 @@ impl PdfWindow {
         )
     }
 
+    fn sidebar_scroll<'a>(&self, scroll: iced::widget::Scrollable<'a, Message>) -> Element<'a, Message> {
+        #[cfg(target_os = "macos")]
+        if !self.image_mode {
+            let scroll = scroll.style(|theme,status| {
+                let mut style=style::scrollbar(theme,status);
+                reading_scroll::transparent(&mut style);
+                style
+            });
+            return reading_scroll::decorate(scroll,reading_scroll::Kind::Sidebar);
+        }
+        scroll.into()
+    }
+
     fn sidebar_view<'a>(&'a self, viewer: &'a PdfViewer, sidebar: Sidebar) -> Element<'a, Message> {
         let tab = |label: &'a str, glyph: Icon, which: Sidebar| component::Tab {
             label,
@@ -2471,35 +2582,58 @@ impl PdfWindow {
             Sidebar::Thumbnails => {
                 let gap = self.dragging_gap();
                 let count = viewer.page_count();
-                let thumbnails = viewer
+                let width = self.thumbnail_width();
+                // Only rebuild the list when something a row displays changes.
+                // Keep the inputs in page order so reordering carries each preview
+                // and label to its new position.
+                let rows: Vec<_> = viewer
                     .info
                     .page_sizes
                     .iter()
                     .enumerate()
                     .map(|(page, size)| {
-                        let dragged = self.is_dragged(page);
+                        (
+                            size.width.to_bits(),
+                            size.height.to_bits(),
+                            viewer.previews.get(&page).map(|handle| handle.id()),
+                            self.is_dragged(page),
+                        )
+                    })
+                    .collect();
+                let contents = (
+                    rows,
+                    &viewer.info.page_labels,
+                    &viewer.selected_pages,
+                    viewer.current,
+                    width.to_bits(),
+                    gap,
+                    ui::dir::rtl(),
+                );
+                let list = iced::widget::lazy(contents, move |_| {
+                    let thumbnails = viewer.info.page_sizes.iter().enumerate().map(|(page, size)| {
                         thumbnail(
                             viewer,
                             page,
                             *size,
-                            self.thumbnail_width(),
+                            width,
                             gap == Some(page),
-                            dragged,
+                            self.is_dragged(page),
                         )
                     });
-                let list = column(thumbnails)
-                    .push(pages_ui::drop_marker(gap == Some(count)))
-                    .spacing(0)
-                    .width(Fill)
-                    .align_x(Center);
-                let list = mouse_area(container(list).padding([0, 16]))
+                    column(thumbnails)
+                        .push(pages_ui::drop_marker(gap == Some(count)))
+                        .spacing(0)
+                        .width(Fill)
+                        .align_x(Center)
+                });
+                let list = mouse_area(container(list).width(Fill).padding([0, 16]))
                     .on_move(Message::ThumbnailsMoved)
                     .on_exit(Message::ThumbnailsLeft);
                 ui::probe::probe(
-                    component::scroll(list)
+                    self.sidebar_scroll(component::scroll(list)
                         .on_scroll(Message::ThumbnailsScrolled)
                         .id(self.thumbnails_id.clone())
-                        .height(Fill),
+                        .height(Fill)),
                     &self.thumbnails_bounds,
                 )
             }
@@ -2520,7 +2654,7 @@ impl PdfWindow {
                     None => crate::fl!("pdf-no-bookmarks-detail-unbound"),
                 },
             ),
-            Sidebar::Bookmarks => component::scroll(
+            Sidebar::Bookmarks => self.sidebar_scroll(component::scroll(
                 column(self.bookmarks.iter().map(|bookmark| {
                     let label = format!("{}  {}", viewer.page_label(bookmark.page), bookmark.title);
                     row![
@@ -2549,14 +2683,11 @@ impl PdfWindow {
                 .padding(12)
                 .width(Fill),
             )
-            .height(Fill)
-            .into(),
+            .height(Fill)),
             Sidebar::Contents => {
                 let mut entries = Vec::new();
                 outline_entries(&viewer.info.outline, 0, viewer.current, &mut entries);
-                component::scroll(column(entries).spacing(2).padding(12).width(Fill))
-                    .height(Fill)
-                    .into()
+                self.sidebar_scroll(component::scroll(column(entries).spacing(2).padding(12).width(Fill)).height(Fill))
             }
         };
         column![tabs, list].into()
@@ -2564,6 +2695,7 @@ impl PdfWindow {
 }
 
 /// History buttons share the shortcuts' messages and show their current bindings.
+#[cfg(not(target_os = "macos"))]
 fn navigation_tools(viewer: &PdfViewer, in_menu: bool) -> Element<'static, Message> {
     let buttons = [
         (
@@ -2609,16 +2741,16 @@ fn thumbnail_height(size: &prev_pdf::geometry::Size, width: f32) -> f32 {
     width * size.height / size.width.max(1.0)
 }
 
-fn thumbnail<'a>(
-    viewer: &'a PdfViewer,
+fn thumbnail(
+    viewer: &PdfViewer,
     page: usize,
     size: prev_pdf::geometry::Size,
     width: f32,
     marker: bool,
     dragged: bool,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let height = thumbnail_height(&size, width);
-    let picture: Element<'a, Message> = match viewer.previews.get(&page) {
+    let picture: Element<'static, Message> = match viewer.previews.get(&page) {
         Some(handle) => image(handle.clone())
             .width(width)
             .height(height)
@@ -3141,7 +3273,11 @@ pub(super) mod tests {
                 &renderer,
                 &Limits::new(iced::Size::ZERO, iced::Size::new(width, 56.0)),
             );
-            let more = layout.children()[0].children().last().unwrap();
+            #[cfg(target_os = "macos")]
+            let controls = &layout.children()[1]; // the row above the drag surface
+            #[cfg(not(target_os = "macos"))]
+            let controls = &layout;
+            let more = controls.children()[0].children().last().unwrap();
             assert!(
                 more.size().width >= component::TOOL_WIDTH,
                 "More measured {} points at {width}",

@@ -367,6 +367,8 @@ pub enum Message {
     CloseWindow,
     /// Open or close the assistant panel, which the app keeps.
     ToggleAssistant,
+    #[cfg(target_os = "macos")]
+    OpenReadingAssistant,
     /// A message from the app's panel in this window's side, which the
     /// app takes back.
     Side(crate::ui::Outside),
@@ -378,6 +380,8 @@ pub enum Message {
     /// A downscaled copy, for its load and edit generation, and its level.
     LevelReady(usize, u64, u64, u32, Option<Handle>),
     LevelAllocated(usize, u64, u64, u32, Option<Allocation>),
+    /// A downscaled copy the GPU had no room for, kept to draw as it is.
+    LevelRefused(usize, u64, u64, u32, Handle),
     SvgRendered(usize, f32, Option<Handle>),
     SvgAllocated(usize, f32, Option<Allocation>),
     Canvas(CanvasEvent),
@@ -1046,6 +1050,9 @@ impl ImageWindow {
         item.state = ItemState::Loading;
         let this_load = next_load();
         item.load = this_load;
+        // The photo engine's copy from an earlier load, of a file since
+        // reverted or reloaded, never shows under this one.
+        item.early = None;
         // The one shown is read once for both the photo engine's
         // screen-sized copy, shown while the full decode runs, and prev's
         // own decode.
@@ -1067,6 +1074,8 @@ impl ImageWindow {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            #[cfg(target_os = "macos")]
+            Message::OpenReadingAssistant => Task::none(),
             Message::ToggleFloatingBars
             | Message::OpenSettings
             | Message::Open
@@ -1132,11 +1141,37 @@ impl ImageWindow {
                     return Task::none();
                 }
                 match handle {
-                    Some(handle) => allocate(handle, move |allocation| {
-                        Message::LevelAllocated(index, load, generation, level, allocation)
-                    }),
+                    Some(handle) => {
+                        let fallback = handle.clone();
+                        allocate(handle, move |allocation| match allocation {
+                            Some(_) => {
+                                Message::LevelAllocated(index, load, generation, level, allocation)
+                            }
+                            None => Message::LevelRefused(
+                                index,
+                                load,
+                                generation,
+                                level,
+                                fallback.clone(),
+                            ),
+                        })
+                    }
                     None => self.update(Message::LevelAllocated(index, load, generation, level, None)),
                 }
+            }
+            Message::LevelRefused(index, load, generation, level, handle) => {
+                if !self.is_current_version(index, load, generation) {
+                    return Task::none();
+                }
+                if let Some(shown) = self.shown_mut(index) {
+                    shown.levels_pending.remove(&level);
+                    // Drawn from memory instead, so the screen is not left
+                    // with a coarser copy or the thumbnail.
+                    if shown.reduced.as_ref().is_none_or(|(kept, _)| level < *kept) {
+                        shown.reduced = Some((level, handle));
+                    }
+                }
+                Task::none()
             }
             Message::LevelAllocated(index, load, generation, level, allocation) => {
                 if !self.is_current_version(index, load, generation) {
@@ -1479,6 +1514,7 @@ impl ImageWindow {
                 }
                 // Reload from disk and start editing afresh.
                 self.items[self.current].state = ItemState::Waiting;
+                self.items[self.current].early = None;
                 self.selection = None;
                 Task::batch([self.load_next(), self.refresh_inspector()])
             }
@@ -1910,6 +1946,16 @@ impl ImageWindow {
     // Editing.
 
     fn edit(&mut self, edit: Edit) -> Task<Message> {
+        // Until prev's own decode of the photo shown is in, only the photo
+        // engine's copy of it may show: nothing turns or flips that, and
+        // nothing is kept to do later.
+        if matches!(
+            edit,
+            Edit::RotateLeft | Edit::RotateRight | Edit::FlipHorizontal | Edit::FlipVertical
+        ) && !self.decoded()
+        {
+            return Task::none();
+        }
         match edit {
             Edit::Color(adjust) => self.color = adjust,
             Edit::ResetColor => self.color = ColorAdjust::default(),
@@ -2428,6 +2474,24 @@ impl ImageWindow {
         shown.latest_frame()
     }
 
+    /// Gives back tile memory over its share in each image's Markup.
+    pub fn fit_tile_memory(&mut self) {
+        for item in &mut self.items {
+            if let Some(markup) = item.markup.as_mut() {
+                markup.window.fit_tile_memory();
+            }
+        }
+    }
+
+    /// Whether prev's own decode of the photo shown is in. Before it, at
+    /// most the Mac photo engine's copy shows, and Rotate, flip and Markup
+    /// do nothing, by any route.
+    pub(super) fn decoded(&self) -> bool {
+        self.items
+            .get(self.current)
+            .is_some_and(|item| matches!(item.state, ItemState::Loaded(_)))
+    }
+
     /// Whether the image shown can be edited: not an SVG drawing or an
     /// animation.
     fn editable(&self) -> bool {
@@ -2753,9 +2817,11 @@ impl ImageWindow {
     /// The toolbar, with groups that do not fit the window's width in a
     /// "More" menu at its end.
     fn toolbar(&self) -> Element<'_, Message> {
-        component::toolbar(iced::widget::responsive(move |size| {
+        let bar = ui::reading::document_toolbar(iced::widget::responsive(move |size| {
             self.toolbar_at(size.width)
-        }))
+        }));
+        // A press belongs to the photo that supplied the controls, including after a reload.
+        ui::bound::Bound::new((self.current, self.items[self.current].load), bar).into()
     }
 
     fn toolbar_at<'a>(&'a self, width: f32) -> Element<'a, Message> {
@@ -2797,14 +2863,14 @@ impl ImageWindow {
             .and_then(|shown| shown.editor.as_ref())
             .filter(|_| !marked);
         let when = |glyph: Icon, label: String, enabled: bool, message: Message| {
-            component::tool(glyph, label, enabled.then_some(message))
+            ui::reading::document_tool(glyph, label, false, enabled.then_some(message))
         };
         let panel = |glyph: Icon, label: String, which: Panel| {
-            component::toggle_tool(
+            ui::reading::document_tool(
                 glyph,
                 label,
                 self.panel == Some(which),
-                Message::TogglePanel(which),
+                Some(Message::TogglePanel(which)),
             )
         };
         // Tools that change pixels, for images that can be edited.
@@ -2824,7 +2890,7 @@ impl ImageWindow {
         // Open, and the sidebar's button when there are images to list.
         let mut start = vec![ui::open_file(Message::Open)];
         if self.items.len() > 1 {
-            start.push(component::toggle_tool(
+            start.push(ui::reading::document_tool(
                 if self.sidebar {
                     Icon::LeftPanelClose
                 } else {
@@ -2832,7 +2898,7 @@ impl ImageWindow {
                 },
                 crate::fl!("image-sidebar"),
                 self.sidebar,
-                Message::ToggleSidebar,
+                Some(Message::ToggleSidebar),
             ));
         }
         let start_width = tools(start.len() as f32);
@@ -2893,11 +2959,11 @@ impl ImageWindow {
         };
         slots.push((
             component::group([
-                component::toggle_tool(
+                ui::reading::document_tool(
                     Icon::FitPage,
                     crate::fl!("image-fit"),
                     fitted,
-                    Message::FitToWindow,
+                    Some(Message::FitToWindow),
                 ),
                 component::toggle_tool(
                     Icon::OneToOne,
@@ -3011,22 +3077,36 @@ impl ImageWindow {
                     Panel::AdjustColor,
                 ),
                 panel(Icon::Info, crate::fl!("image-inspector"), Panel::Inspector),
-                component::toggle_tool(
+                ui::reading::document_tool(
                     Icon::SmartToy,
                     crate::fl!("assistant-title"),
-                    self.assistant_shown,
-                    Message::ToggleAssistant,
+                    !cfg!(target_os = "macos") && self.assistant_shown,
+                    Some({
+                        #[cfg(target_os = "macos")]
+                        {
+                            Message::OpenReadingAssistant
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            Message::ToggleAssistant
+                        }
+                    }),
                 ),
                 if markable {
-                    component::toggle_tool(
+                    ui::reading::document_tool(
                         Icon::EditDocument,
                         crate::fl!("image-markup"),
                         self.markup()
                             .is_some_and(|markup| markup.window.markup_bar_shown()),
-                        Message::ToggleMarkup,
+                        Some(Message::ToggleMarkup),
                     )
                 } else {
-                    component::tool(Icon::EditDocument, crate::fl!("image-markup"), None)
+                    ui::reading::document_tool(
+                        Icon::EditDocument,
+                        crate::fl!("image-markup"),
+                        false,
+                        None,
+                    )
                 },
             ]),
             DIVIDER_WIDTH + tools(5.0) + 8.0,

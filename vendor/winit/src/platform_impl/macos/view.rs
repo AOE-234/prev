@@ -16,6 +16,10 @@ use objc2_foundation::{
     NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger,
 };
 
+use objc2_quartz_core::CADisplayLink;
+mod display_link;
+pub(crate) use display_link::{flush_document_scroll, stop_document_scroll, take_document_scroll};
+
 use super::app_state::ApplicationDelegate;
 use super::cursor::{default_cursor, invisible_cursor};
 use super::event::{
@@ -113,6 +117,11 @@ pub struct ViewState {
     /// Strong reference to the global application state.
     app_delegate: Retained<ApplicationDelegate>,
 
+    pacing_enabled: Cell<bool>,
+    link: RefCell<Option<Retained<CADisplayLink>>>,
+    expiry: RefCell<Option<Retained<objc2_foundation::NSTimer>>>,
+    captured: RefCell<Option<crate::event::MacScrollSample>>,
+    pending: RefCell<crate::platform::macos::pacing::ScrollQueue>,
     cursor_state: RefCell<CursorState>,
     ime_position: Cell<NSPoint>,
     ime_size: Cell<NSSize>,
@@ -156,6 +165,16 @@ declare_class!(
     }
 
     unsafe impl WinitView {
+        #[method(prevScrollExpiry:)]
+        fn scroll_expiry(&self, timer: &objc2_foundation::NSTimer) {
+            self.check_expiry(timer);
+        }
+
+        #[method(prevDisplayTick:)]
+        fn display_tick(&self, link: &CADisplayLink) {
+            self.on_display_tick(link);
+        }
+
         #[method(isFlipped)]
         fn is_flipped(&self) -> bool {
             // `winit` uses the upper-left corner as the origin.
@@ -686,8 +705,6 @@ declare_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             trace_scope!("scrollWheel:");
 
-            self.mouse_motion(event);
-
             let delta = {
                 let (x, y) = unsafe { (event.scrollingDeltaX(), event.scrollingDeltaY()) };
                 if unsafe { event.hasPreciseScrollingDeltas() } {
@@ -699,6 +716,9 @@ declare_class!(
                     MouseScrollDelta::LineDelta(x as f32, y as f32)
                 }
             };
+
+            self.begin_scroll(event, delta, None);
+            self.motion(event, true);
 
             // The "momentum phase," if any, has higher priority than touch phase (the two should
             // be mutually exclusive anyhow, which is why the API is rather incoherent). If no momentum
@@ -718,18 +738,17 @@ declare_class!(
             self.update_modifiers(event, false);
 
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
-            self.queue_event(WindowEvent::MouseWheel {
+            self.queue_gesture_event(WindowEvent::MouseWheel {
                 device_id: DEVICE_ID,
                 delta,
                 phase,
             });
+            self.finish_scroll();
         }
 
         #[method(magnifyWithEvent:)]
         fn magnify_with_event(&self, event: &NSEvent) {
             trace_scope!("magnifyWithEvent:");
-
-            self.mouse_motion(event);
 
             #[allow(non_upper_case_globals)]
             let phase = match unsafe { event.phase() } {
@@ -737,11 +756,13 @@ declare_class!(
                 NSEventPhase::Changed => TouchPhase::Moved,
                 NSEventPhase::Cancelled => TouchPhase::Cancelled,
                 NSEventPhase::Ended => TouchPhase::Ended,
-                _ => return,
+                _ => { self.mouse_motion(event); return; },
             };
 
             let magnification = unsafe { event.magnification() };
-            self.queue_event(WindowEvent::PinchGesture {
+            self.begin_scroll(event, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)), Some(magnification));
+            self.motion(event, true);
+            self.queue_gesture_event(WindowEvent::PinchGesture {
                 device_id: DEVICE_ID,
                 delta: magnification,
                 phase,
@@ -749,6 +770,7 @@ declare_class!(
             // iced has no pinch event and drops this one, so prev also sends
             // the pinch as the Command-scroll it zooms with.
             self.queue_pinch_as_command_scroll(magnification);
+            self.finish_scroll();
         }
 
         #[method(smartMagnifyWithEvent:)]
@@ -874,6 +896,11 @@ impl WinitView {
         let mtm = MainThreadMarker::from(window);
         let this = mtm.alloc().set_ivars(ViewState {
             app_delegate: app_delegate.retain(),
+            pacing_enabled: Default::default(),
+            link: Default::default(),
+            expiry: Default::default(),
+            captured: Default::default(),
+            pending: Default::default(),
             cursor_state: Default::default(),
             ime_position: Default::default(),
             ime_size: Default::default(),
@@ -914,6 +941,14 @@ impl WinitView {
         //
         // unsafe { msg_send_id![self, window] }
         self.ivars()._ns_window.load().expect("view to have a window")
+    }
+
+    fn queue_gesture_event(&self, event: WindowEvent) {
+        if let Some(sample) = self.ivars().captured.borrow_mut().as_mut() {
+            sample.events.push(event);
+            return;
+        }
+        self.queue_event(event);
     }
 
     fn queue_event(&self, event: WindowEvent) {
@@ -1019,15 +1054,15 @@ impl WinitView {
         let changed = held.state() != ModifiersState::SUPER;
         if changed {
             let command = Modifiers::from(ModifiersState::SUPER);
-            self.queue_event(WindowEvent::ModifiersChanged(command));
+            self.queue_gesture_event(WindowEvent::ModifiersChanged(command));
         }
-        self.queue_event(WindowEvent::MouseWheel {
+        self.queue_gesture_event(WindowEvent::MouseWheel {
             device_id: DEVICE_ID,
             delta: MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, pixels)),
             phase: TouchPhase::Moved,
         });
         if changed {
-            self.queue_event(WindowEvent::ModifiersChanged(held));
+            self.queue_gesture_event(WindowEvent::ModifiersChanged(held));
         }
     }
 
@@ -1180,6 +1215,10 @@ impl WinitView {
     }
 
     fn mouse_motion(&self, event: &NSEvent) {
+        self.motion(event, false);
+    }
+
+    fn motion(&self, event: &NSEvent, gesture_anchor: bool) {
         let window_point = unsafe { event.locationInWindow() };
         let view_point = self.convertPoint_fromView(window_point, None);
         let frame = self.frame();
@@ -1200,10 +1239,11 @@ impl WinitView {
 
         self.update_modifiers(event, false);
 
-        self.queue_event(WindowEvent::CursorMoved {
+        let moved = WindowEvent::CursorMoved {
             device_id: DEVICE_ID,
             position: view_point.to_physical(self.scale_factor()),
-        });
+        };
+        if gesture_anchor { self.queue_gesture_event(moved); } else { self.queue_event(moved); }
     }
 }
 

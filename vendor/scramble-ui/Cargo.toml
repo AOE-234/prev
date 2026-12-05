@@ -35,6 +35,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 [dev-dependencies]
 iced_test = "0.14"
 tempfile = "3"
+ttf-parser = "0.25"
 
 # Right to left text in text inputs, and the keyboard layout in use; see
 # vendor/PATCHES.md. Apps using this crate add the same section, pointing

@@ -136,6 +136,11 @@ fn main() -> iced::Result {
         Err(error) => eprintln!("prev: running without single instance: {error}"),
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(directory) = prev_store::paths::data_dir() {
+        prev_frame_timing::start(directory, env!("PREV_COMMIT"));
+    }
+
     // The system's font list, read on a thread of its own while the rest
     // starts up rather than during the first window's first layout. The
     // interface waits for it there only if it is not ready yet.
@@ -149,6 +154,37 @@ fn main() -> iced::Result {
     // running prev instead of starting another.
     #[cfg(target_os = "macos")]
     {
+        prev_frame_timing::set_render_result_filter(|message| {
+            use prev::pdf::{viewer::PdfMessage, window::Message::Viewer};
+            let app::Message::Pdf(id, Viewer(mut_ref)) = message.downcast_ref::<app::Message>()?
+            else {
+                return None;
+            };
+            let mut result = mut_ref;
+            while let PdfMessage::Fresh(_, inner) = result {
+                result = inner;
+            }
+            matches!(
+                result,
+                PdfMessage::DisplayReady(..)
+                    | PdfMessage::PreviewReady(..)
+                    | PdfMessage::TileReady(..)
+                    | PdfMessage::TextReady(..)
+                    | PdfMessage::LinksReady(..)
+            )
+            .then_some(*id)
+        });
+        prev_frame_timing::set_external_command_filter(|message| {
+            matches!(
+                message.downcast_ref::<app::Message>(),
+                Some(app::Message::External(
+                    External::Control(_)
+                        | External::Assistant(_, _)
+                        | External::OpenPaths(_)
+                        | External::SaveForShare
+                ))
+            )
+        });
         let files = sender.clone();
         winit::platform::open_files::set_handler(move |paths| {
             send(&files, External::OpenPaths(paths))

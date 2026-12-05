@@ -126,6 +126,8 @@ markup-notes-page = Page { $page }
 # $error is one of the lowercase reasons below, or a technical message.
 markup-change-failed = Could not change the document: { $error }
 markup-copy-area-failed = Could not copy the area: { $error }
+# $page is the page's number or label as the window shows it.
+pdf-copy-text-failed = Could not read the text of page { $page }, so nothing was copied
 # Reasons placed in the messages above and in drag-area-failed.
 markup-document-closed = the document closed
 markup-render-area-failed = could not render the area
@@ -1048,3 +1050,24 @@ assistant-problem-other = { $model } did not answer: { $message }
 
 pdf-look-up = Look Up “{ $text }”
 pdf-open-link = Open Link
+reading-page = Page
+reading-scrolling = Scrolling
+reading-one = One
+reading-two = Two side by side
+reading-one-page = One page
+reading-two-pages = Two pages side by side
+reading-move-page = Move the page
+reading-bookmark = Bookmark this page
+reading-pages = Pages
+reading-more-marks = More marking tools
+reading-pen = Pen
+reading-text = Text
+reading-shape = Shape
+reading-page-tools = Page tools
+reading-choose-app = Choose application…
+reading-invalid-app = Choose a Mac application.
+reading-launch-error = Could not open the Assistant application. { $error }
+reading-assistant-app = Reading bar Assistant
+reading-no-app = No application chosen
+reading-built-in-assistant = Built-in assistant panel
+reading-other-toolbars = Toggle auto-hide for other toolbars

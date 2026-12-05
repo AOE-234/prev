@@ -2,12 +2,28 @@
 
 # prev
 
-This development branch is the source snapshot of the latest installed
-personal build as of 2026-12-03. It includes macOS reader and editing
-changes and a warm interface theme. Known save, export and sharing
-limitations remain. In Two Pages view, after rotating a page and scrolling,
-Delete can still act on the rotated page. The prev source remains available under
-[AGPL-3.0-or-later](LICENSE).
+This 4 December 2026 development snapshot of the personal macOS build
+includes a warm coral theme, a larger one-row reading bar, scrolling
+improvements and fixes for photo editing and Undo. On macOS it loads
+system icons at runtime through AppKit. It also includes six custom or
+open-source toolbar icons and Material Symbols fallbacks.
+The source is available under [AGPL-3.0-or-later](LICENSE).
+
+**Known limitations in this snapshot**
+
+- At some window heights, scrolling or search can leave a page command
+  targeting the wrong PDF page (#35). In Two Pages view, Delete can
+  still act on a previously rotated page after scrolling.
+- If another program replaces an open PDF at the same path, autosave
+  can overwrite the replacement (#39).
+- Exporting markup on a rotated photo before autosave finishes can
+  cause Close to overwrite the exported markup (#36).
+- The 3 December snapshot also showed that Quit can miss an edit
+  entered while waiting on another window, a failed multi-file export
+  can overwrite an earlier output, and a delayed Share recipient can
+  receive a changed or replaced file. The toolbar update leaves those
+  paths as they were. Verify saved edits and exports by reopening them,
+  and share a verified copy when the original might change.
 
 A fast, open source document and image viewer for Linux, Windows and
 macOS, similar to macOS Preview. Built in Rust with [iced](https://iced.rs) and

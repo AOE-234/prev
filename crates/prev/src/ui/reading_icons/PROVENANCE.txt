@@ -1,0 +1,31 @@
+Provenance and Licensing of Reading-Bar Mask Files
+===================================================
+
+This directory contains 10 pre-rasterized Retina alpha `.mask` files for
+custom and open-source reading-bar icons. The repository contains no extracted Apple symbol masks. The reading bar
+loads macOS system symbols from AppKit at runtime and uses its bundled
+open-source Material Symbols Rounded for fallback.
+
+Original prev SVG artwork (AGPL-3.0-or-later, same license as prev):
+- sidebar.mask
+- window/sidebar.mask
+  Rounded rectangle outline with vertical sidebar divider.
+- pen.mask
+- window/pen.mask
+  Hollow diagonal pen outline for toggling the markup strip.
+- more.mask
+- window/more.mask
+  Three horizontal dots for the overflow menu.
+
+Material Symbols Rounded artwork (Apache-2.0, Google Material Symbols):
+- prev.rotate-right-crisp.mask
+- window/prev.rotate-right-crisp.mask
+  Derived from Material Symbols Rounded `rotate_right` (U+E41A).
+- prev.rotate-left-crisp.mask
+  Horizontal mirror of the standard `rotate_right` mask.
+- sticky_note_thin.mask
+  Redrawn with a thinner stroke from the Material Symbols Rounded
+  `sticky_note_2` (U+F1FC) glyph used for the Notes sidebar.
+
+License text for the Material Symbols derivatives is provided in
+crates/prev/assets/fonts/LICENSE-MaterialSymbols.txt.
