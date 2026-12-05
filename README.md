@@ -2,28 +2,50 @@
 
 # prev
 
-This 4 December 2026 development snapshot of the personal macOS build
-includes a warm coral theme, a larger one-row reading bar, scrolling
-improvements and fixes for photo editing and Undo. On macOS it loads
-system icons at runtime through AppKit. It also includes six custom or
-open-source toolbar icons and Material Symbols fallbacks.
-The source is available under [AGPL-3.0-or-later](LICENSE).
+## macOS Coral Edition (Apple Silicon)
 
-**Known limitations in this snapshot**
+Welcome! This is a personal macOS-focused fork of [prev](https://prev.run) tailored for smooth reading, markup, and document review on Apple Silicon Macs. The full source is available on the `my-coral-theme` branch under [AGPL-3.0-or-later](LICENSE).
 
-- At some window heights, scrolling or search can leave a page command
-  targeting the wrong PDF page (#35). In Two Pages view, Delete can
-  still act on a previously rotated page after scrolling.
-- If another program replaces an open PDF at the same path, autosave
-  can overwrite the replacement (#39).
-- Exporting markup on a rotated photo before autosave finishes can
-  cause Close to overwrite the exported markup (#36).
-- The 3 December snapshot also showed that Quit can miss an edit
-  entered while waiting on another window, a failed multi-file export
-  can overwrite an earlier output, and a delayed Share recipient can
-  receive a changed or replaced file. The toolbar update leaves those
-  paths as they were. Verify saved edits and exports by reopening them,
-  and share a verified copy when the original might change.
+### What's different for macOS users
+
+- **Warm coral-and-paper theme** in both light and dark modes, designed for comfortable long-session reading.
+- **Redesigned one-row reading bar** sized cleanly for MacBook displays. On macOS it loads Apple's native SF Symbols live at runtime through AppKit, alongside six original/open-source toolbar icons and Material Symbols fallbacks on other platforms.
+- **Natural Mac trackpad feel:** smooth panning and pinch-to-zoom around the pointer, Retina-matched two-finger scrolling, and hand-cursor feedback while panning.
+- **macOS desktop polish:** native **File > Open Recent** and Dock recent files, Apple Silicon performance optimizations, and fixes for photo editing and Undo.
+
+### Install on macOS (Apple Silicon)
+
+1. Download the latest Apple Silicon disk image (`prev-*-arm64.dmg`) from the [Releases page](https://github.com/AOE-234/prev/releases/latest).
+2. Open the `.dmg` and drag **`prev.app`** into your **Applications** folder.
+3. **First launch (ad-hoc signed app):** Because this personal fork is signed ad hoc rather than notarized with a paid Apple Developer ID, macOS Gatekeeper may block it the first time you open it. To allow it, use either option:
+   - **System Settings:** Try opening `prev` once, dismiss the warning, then open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
+   - **Terminal:** Remove the download quarantine flag with:
+     ```sh
+     xattr -dr com.apple.quarantine /Applications/prev.app
+     ```
+
+### Build from source on Apple Silicon
+
+With Rust (1.95+) and Xcode Command Line Tools installed:
+
+```sh
+git clone --branch my-coral-theme --single-branch https://github.com/AOE-234/prev.git
+cd prev
+cargo build --release --locked -p prev
+# Or build a production macOS app bundle and disk image (.dmg):
+PREV_PRODUCTION=1 packaging/macos/bundle.sh --arch arm64 --dmg
+```
+
+### Known limitations
+
+- **Page targeting (#35):** At some window heights, scrolling or search can leave a page command targeting the wrong PDF page. In Two Pages view, Delete can still act on a previously rotated page after scrolling.
+- **Externally replaced files (#39):** If another program replaces an open PDF at the same path, autosave can overwrite the replacement.
+- **Rotated photo markup (#36):** Exporting markup on a rotated photo before autosave finishes can cause Close to overwrite the exported markup.
+- **Save, export, and share caveats (from the 3 December snapshot):** Quit can miss an edit entered while waiting on another window, a failed multi-file export can overwrite an earlier output, and a delayed Share recipient can receive a changed or replaced file. Verify important saved edits and exports by reopening them, and share a verified copy when the original might change.
+
+---
+
+### Upstream prev overview
 
 A fast, open source document and image viewer for Linux, Windows and
 macOS, similar to macOS Preview. Built in Rust with [iced](https://iced.rs) and
